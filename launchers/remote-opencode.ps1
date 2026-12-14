@@ -107,6 +107,10 @@ if ($REMOTE_SSH) {
     $match = [regex]::Match($REMOTE_SSH, '([a-zA-Z0-9._-]+)@([a-zA-Z0-9._-]+)')
     if ($match.Success) {
         $hostOnly = $match.Groups[2].Value
+    } else {
+        # `ssh host` / `ssh -p 22 host`: without user@, the destination is the last word.
+        $last = ($REMOTE_SSH.Trim() -split '\s+')[-1]
+        if ($last -match '^[a-zA-Z0-9._][a-zA-Z0-9._-]*$') { $hostOnly = $last }
     }
 }
 
@@ -116,7 +120,8 @@ if ($REMOTE_WORKDIR) {
     if (-not $dirSlug) { $dirSlug = "root" }
 }
 
-$sessionDir = Join-Path $env:USERPROFILE ".opencode/remote-sessions/${hostOnly}_${dirSlug}"
+# $env:USERPROFILE is unset under PowerShell 7 on Linux/macOS; $HOME works everywhere.
+$sessionDir = Join-Path $HOME ".opencode/remote-sessions/${hostOnly}_${dirSlug}"
 
 New-Item -ItemType Directory -Force -Path $sessionDir | Out-Null
 Set-Location $sessionDir
