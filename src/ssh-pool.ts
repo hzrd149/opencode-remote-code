@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto"
 import os from "node:os"
 import { Client, type ClientChannel, type SFTPWrapper } from "ssh2"
 import type { RemoteConfig } from "./config.js"
 import { createHostVerifier } from "./known-hosts.js"
 import { resolveSSHAuth, agentAuthenticationError } from "./ssh-auth.js"
-import { resolveConnectSettings, type ConnectSettings } from "./ssh-options.js"
+import { parseSshOptions, resolveConnectSettings, type ConnectSettings } from "./ssh-options.js"
 import { quoteShell } from "./shell-quote.js"
 
 export interface PoolExecOptions {
@@ -16,7 +17,7 @@ export interface PoolExecOptions {
    */
   timeout?: number
   decode?: (buf: Buffer) => string
-  /** Abort the command (or the wait for a free connection). Rejects with an `AbortError`. */
+  /** Abort the command (or the wait for a free channel). Rejects with an `AbortError`. */
   signal?: AbortSignal
   /** Per-stream byte cap (stdout and stderr separately). Default 10 MiB. */
   maxOutputBytes?: number
@@ -24,7 +25,7 @@ export interface PoolExecOptions {
   killGraceMs?: number
   /** Bytes for the command's stdin; stdin is closed (EOF) right after exec either way. */
   stdin?: string | Buffer
-  /** Max wait for a free pooled connection. Default 120 s. */
+  /** Max wait for a free SSH channel. Default 120 s. */
   acquireTimeout?: number
 }
 
@@ -45,10 +46,14 @@ export interface PoolExecResult {
 }
 
 export interface SftpOptions {
-  /** Whole-call timeout in ms (default 5 min); on expiry the connection is evicted. */
+  /**
+   * Whole-call timeout in ms (default 5 min). On expiry the call rejects and
+   * the shared SFTP channel is retired: it closes once its other in-flight
+   * calls finish, and the next call opens a fresh one.
+   */
   timeout?: number
   signal?: AbortSignal
-  /** Retry once on a fresh connection after a transport failure (only for read-only `fn`). */
+  /** Retry once (on a fresh channel/connection) after a transport failure; only for read-only `fn`. */
   idempotent?: boolean
   acquireTimeout?: number
 }
@@ -68,12 +73,30 @@ export interface SSHPool {
    */
   exec(command: string, options?: PoolExecOptions): Promise<PoolExecResult>
   /**
-   * Run `fn` with an SFTP session on a pooled connection. Channel errors and
-   * unexpected closes reject (never crash the process) and evict the
-   * connection; the call is bounded by `options.timeout`.
+   * Run `fn` against the pool's persistent SFTP session. The session is shared
+   * by concurrent calls (SFTP requests are tagged, so they pipeline over one
+   * channel): `fn` must not `end()` it or leave listeners attached to it.
+   * Channel errors and unexpected closes reject every in-flight call (never
+   * crash the process) and the next call reopens the channel; each call is
+   * bounded by `options.timeout`.
    */
   withSftp<T>(fn: (sftp: SFTPWrapper) => Promise<T>, options?: SftpOptions): Promise<T>
   close(): Promise<void>
+}
+
+/** Transport tuning; defaults come from `config.pool` (see `createSSHPool`). */
+export interface SSHPoolOptions {
+  /**
+   * Upper bound on SSH connections. Only the first is opened eagerly; more are
+   * opened lazily when every connection is at its channel limit.
+   */
+  maxConnections?: number
+  /**
+   * Concurrent channels (exec commands plus the one SFTP channel) per
+   * connection. Default 10, OpenSSH's `MaxSessions` default; when the server
+   * refuses a channel below this, the pool learns the lower limit.
+   */
+  maxChannelsPerConnection?: number
 }
 
 export const DEFAULT_EXEC_TIMEOUT_MS = 120_000
@@ -81,13 +104,15 @@ export const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 export const DEFAULT_KILL_GRACE_MS = 2_000
 export const DEFAULT_ACQUIRE_TIMEOUT_MS = 120_000
 export const DEFAULT_SFTP_TIMEOUT_MS = 300_000
+/** OpenSSH's default `MaxSessions`. */
+export const DEFAULT_MAX_CHANNELS_PER_CONNECTION = 10
 const SFTP_OPEN_TIMEOUT_MS = 30_000
 
 /**
- * The periodic tick only refills the pool. Dead connections are detected by
- * SSH protocol keepalives (`ServerAliveInterval`/`ServerAliveCountMax`) and by
- * failing operations, never by exec probes that race with real work and trip
- * over login-shell noise.
+ * The periodic tick restores the primary connection and closes idle extra
+ * ones. Dead connections are detected by SSH protocol keepalives
+ * (`ServerAliveInterval`/`ServerAliveCountMax`) and by failing operations,
+ * never by exec probes that race with real work and trip over login-shell noise.
  */
 const HEALTH_CHECK_INTERVAL_MS = 30_000
 const RETRY_DELAY_MS = 500
@@ -96,6 +121,8 @@ const CONNECTION_RETRY_DELAY_MS = 5_000
 /** Hard cap on attempts per replenish() call. Never loop forever. */
 const REPLENISH_MAX_ATTEMPTS = 3
 const REPLENISH_MAX_DELAY_MS = 60_000
+/** Channel refusals tolerated per call before giving up (each one lowers a limit). */
+const MAX_CHANNEL_REFUSALS = 8
 
 /** A failure of the SSH transport itself (as opposed to the remote command). */
 export class SSHTransportError extends Error {
@@ -112,15 +139,66 @@ function abortError(signal: AbortSignal | undefined, what = "operation"): Error 
   return err
 }
 
+/**
+ * The server refused to open a channel (`SSH_MSG_CHANNEL_OPEN_FAILURE`):
+ * OpenSSH answers "administratively prohibited: open failed" once a connection
+ * holds `MaxSessions` channels. ssh2 tags those errors with a numeric `reason`.
+ * The command never started, so it is always safe to try again elsewhere.
+ */
+export function isChannelOpenRefusal(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    typeof (err as { reason?: unknown }).reason === "number" &&
+    err.message.includes("Channel open failure")
+  )
+}
+
 type PoolStatus = "connecting" | "ready" | "failed" | "closed"
 
 interface QueueEntry {
-  resolve: (client: Client) => void
+  resolve: (slot: Slot) => void
   reject: (err: Error) => void
 }
 
 interface PendingConnect {
   cancel: () => void
+}
+
+/** One authenticated SSH connection carrying many channels. */
+interface Conn {
+  readonly id: number
+  readonly client: Client
+  /**
+   * Tickets of the channel slots held on this connection (exec channels plus
+   * the SFTP channel, open or opening). Tickets grow in request order.
+   */
+  slots: Set<number>
+  /** Concurrent-channel limit; lowered when the server refuses a channel. */
+  limit: number
+  sftp?: SftpSession
+  sftpOpening?: Promise<SftpSession>
+  dead: boolean
+}
+
+/** The right to open one channel on `conn`. */
+export interface Slot {
+  readonly conn: Conn
+  readonly ticket: number
+}
+
+/** The persistent SFTP channel of one connection, shared by concurrent `withSftp` calls. */
+interface SftpSession {
+  readonly conn: Conn
+  /** The slot the channel occupies for its whole life. */
+  readonly slot: Slot
+  readonly sftp: SFTPWrapper
+  /** `withSftp` calls currently using it. */
+  users: number
+  dead: boolean
+  /** No new users; closes when the last one leaves (after a per-call timeout). */
+  retired: boolean
+  /** Rejecters of the calls in flight on this channel. */
+  readonly inflight: Set<(err: Error) => void>
 }
 
 function destroyClient(client: Client): void {
@@ -131,9 +209,39 @@ function destroyClient(client: Client): void {
   }
 }
 
+function positiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
+}
+
+/** Reject with an `AbortError` as soon as `signal` fires, without cancelling `promise`. */
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, what: string): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError(signal, what))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal, what))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(e)
+      }
+    )
+  })
+}
+
+/**
+ * Multiplexed SSH transport: one connection by default, with every exec
+ * command and one persistent SFTP session as channels on it. Further
+ * connections (up to `maxConnections`) are opened lazily, only while every
+ * live connection is at its channel limit — e.g. a server with a low
+ * `MaxSessions`, which the pool learns from refused channel opens.
+ */
 export class ConnectionPool {
-  private clients: Client[] = []
-  private busy = new Set<Client>()
+  private conns: Conn[] = []
   private queue: QueueEntry[] = []
   private healthTimer?: NodeJS.Timeout
   private healthRunning = false
@@ -142,15 +250,20 @@ export class ConnectionPool {
   private pendingConnects = new Set<PendingConnect>()
   private retrySleepTimer?: NodeJS.Timeout
   private cancelRetrySleep?: () => void
+  private nextId = 1
+  private nextTicket = 1
   private readonly settings: ConnectSettings
+  private readonly maxConnections: number
+  /** Per-connection channel limit; lowered to what the server accepts (same sshd, same `MaxSessions`). */
+  private maxChannels: number
   ready: Promise<void>
 
   constructor(
     private config: RemoteConfig,
-    private size: number,
-    private staggerMs: number = 0
+    options: SSHPoolOptions = {}
   ) {
-    this.size = Math.max(1, Math.floor(size))
+    this.maxConnections = positiveInt(options.maxConnections, 1)
+    this.maxChannels = positiveInt(options.maxChannelsPerConnection, DEFAULT_MAX_CHANNELS_PER_CONNECTION)
     this.settings = resolveConnectSettings(config.extraOptions ?? [])
     this.ready = this.init()
     // Avoid an unhandled-rejection warning while still letting callers await
@@ -162,45 +275,39 @@ export class ConnectionPool {
     return this.status === "closed"
   }
 
+  /** The primary connection is opened eagerly so setup errors surface at creation. */
   private async init(): Promise<void> {
     try {
-      // Sequential creation with optional stagger to avoid overwhelming legacy SSH servers
-      for (let i = 0; i < this.size; i++) {
-        if (this.isClosed()) throw new Error("Connection pool closed")
-        await this.createClient()
-        if (this.staggerMs > 0 && i < this.size - 1) {
-          await this.sleep(this.staggerMs)
-          if (this.isClosed()) throw new Error("Connection pool closed")
-        }
-      }
+      await this.createConn()
     } catch (err) {
-      // Do not leave half-open sockets behind when startup fails part-way.
-      this.discardClients()
+      // Do not leave half-open sockets behind when startup fails.
+      this.discardConns(err as Error)
       if (!this.isClosed()) this.status = "failed"
       this.stopHealthCheck()
       throw err
     }
 
     if (this.isClosed()) {
-      this.discardClients()
+      this.discardConns(new Error("Connection pool closed"))
       throw new Error("Connection pool closed")
     }
     this.status = "ready"
     this.startHealthCheck()
   }
 
-  private async createClient(): Promise<void> {
+  private createConn(): Promise<Conn> {
     if (this.isClosed()) {
       return Promise.reject(new Error("Connection pool closed"))
     }
     const settings = this.settings
     const createTimeoutMs = settings.readyTimeout + 10_000
     // Resolve before allocating timers/sockets so unavailable credentials cannot
-    // leak a pending connection. Both exec and SFTP use this same auth path.
+    // leak a pending connection.
     const auth = resolveSSHAuth(this.config)
     const verifier = createHostVerifier(settings.hostKeyPolicy, this.config.host, this.config.port)
     return new Promise((resolve, reject) => {
       const client = new Client()
+      let conn: Conn | undefined
       let resolved = false
       const fail = (err: Error) => {
         if (resolved) return
@@ -246,9 +353,13 @@ export class ConnectionPool {
             reject(new Error("Connection pool closed"))
             return
           }
-          this.clients.push(client)
-          resolve()
-          // Hand the new connection to anyone already waiting for one.
+          // Small request/response packets (SFTP calls, channel opens) must not
+          // wait on Nagle + delayed ACK; OpenSSH sets TCP_NODELAY likewise.
+          client.setNoDelay(true)
+          conn = { id: this.nextId++, client, slots: new Set(), limit: this.maxChannels, dead: false }
+          this.conns.push(conn)
+          resolve(conn)
+          // Hand the new connection's channels to anyone already waiting.
           this.processQueue()
         })
         .on("error", (err: Error) => {
@@ -261,16 +372,13 @@ export class ConnectionPool {
                   ? agentAuthenticationError(err)
                   : err)
             )
-          } else {
-            this.removeClient(client)
-            destroyClient(client)
+          } else if (conn) {
+            this.dropConn(conn, new SSHTransportError(`SSH connection error: ${err.message}`, { cause: err }))
           }
         })
         .on("close", () => {
           fail(new SSHTransportError("SSH connection closed during handshake"))
-          this.removeClient(client)
-          if (!this.isClosed() && this.queue.length > 0) this.replenish().catch(() => {})
-          this.processQueue()
+          if (conn) this.dropConn(conn, new SSHTransportError("SSH connection closed (connection lost?)"))
         })
 
       try {
@@ -281,9 +389,28 @@ export class ConnectionPool {
     })
   }
 
-  private removeClient(client: Client): void {
-    this.clients = this.clients.filter((c) => c !== client)
-    this.busy.delete(client)
+  /** Forget a broken connection: its channels fail, waiters get a replacement. */
+  private dropConn(conn: Conn, reason: Error): void {
+    if (conn.dead) return
+    conn.dead = true
+    this.conns = this.conns.filter((c) => c !== conn)
+    if (conn.sftp) this.closeSftpSession(conn.sftp, reason)
+    destroyClient(conn.client)
+    if (!this.isClosed() && (this.queue.length > 0 || this.conns.length === 0)) {
+      this.replenish().catch(() => {})
+    }
+    this.processQueue()
+  }
+
+  /** The first live connection with a free channel (primary first, so extras can idle out). */
+  private freeConn(): Conn | undefined {
+    return this.conns.find((c) => !c.dead && c.slots.size < c.limit)
+  }
+
+  private takeSlot(conn: Conn): Slot {
+    const ticket = this.nextTicket++
+    conn.slots.add(ticket)
+    return { conn, ticket }
   }
 
   private processQueue(): void {
@@ -292,13 +419,14 @@ export class ConnectionPool {
         this.rejectQueue(new Error("Connection pool closed"))
         return
       }
-      const free = this.clients.find((c) => !this.busy.has(c))
-      if (!free) break
+      const conn = this.freeConn()
+      if (!conn) break
       const next = this.queue.shift()
-      if (next) {
-        this.busy.add(free)
-        next.resolve(free)
-      }
+      if (next) next.resolve(this.takeSlot(conn))
+    }
+    if (this.queue.length > 0 && !this.isClosed()) {
+      this.replenish().catch(() => {})
+      this.reclaimIdleSftp()
     }
   }
 
@@ -310,10 +438,25 @@ export class ConnectionPool {
     }
   }
 
+  /**
+   * Last resort when waiters are starved and no further connection may be
+   * opened: an idle SFTP channel gives its slot back (it reopens on demand).
+   */
+  private reclaimIdleSftp(): void {
+    if (this.queue.length === 0 || this.freeConn() || this.allocated() < this.maxConnections) return
+    for (const conn of this.conns) {
+      if (conn.sftp && conn.sftp.users === 0) {
+        this.closeSftpSession(conn.sftp, new SSHTransportError("SFTP channel closed to free a slot"))
+        return
+      }
+    }
+  }
+
   private startHealthCheck(): void {
     if (this.status !== "ready" || this.healthTimer) return
     this.healthTimer = setInterval(() => {
       if (this.isClosed() || this.status === "failed" || this.healthRunning) return
+      this.reapIdleConns()
       this.healthRunning = true
       this.replenish()
         .catch(() => {})
@@ -322,6 +465,17 @@ export class ConnectionPool {
         })
     }, HEALTH_CHECK_INTERVAL_MS)
     this.healthTimer.unref?.()
+  }
+
+  /** Close extra connections that carry no channel; the primary stays. */
+  private reapIdleConns(): void {
+    for (const conn of this.conns.slice(1)) {
+      if (conn.slots.size === 0 && !conn.sftpOpening) {
+        conn.dead = true
+        this.conns = this.conns.filter((c) => c !== conn)
+        this.endClient(conn.client)
+      }
+    }
   }
 
   private stopHealthCheck(): void {
@@ -357,13 +511,21 @@ export class ConnectionPool {
     })
   }
 
-  /** Live plus in-flight connections: what counts against `size`. */
+  /** Live plus in-flight connections: what counts against `maxConnections`. */
   private allocated(): number {
-    return this.clients.length + this.pendingConnects.size
+    return this.conns.length + this.pendingConnects.size
+  }
+
+  /** A connection is wanted: none is live, or waiters are starved and the cap allows another. */
+  private needsConnection(): boolean {
+    if (this.isClosed() || this.status === "failed") return false
+    if (this.allocated() >= this.maxConnections) return false
+    return this.conns.length === 0 || (this.queue.length > 0 && !this.freeConn())
   }
 
   /**
-   * Try to fill the pool up to `size`.
+   * Open connections while `needsConnection()`: after a drop, or when every
+   * live connection is at its channel limit.
    *
    * Bounded on purpose: at most REPLENISH_MAX_ATTEMPTS connection attempts per
    * call, with exponential backoff, and a single summary log when giving up.
@@ -371,19 +533,17 @@ export class ConnectionPool {
    * nothing else would ever wake them.
    */
   private async replenish(): Promise<void> {
-    if (this.isClosed() || this.status === "failed") return
-    if (this.replenishing) return
-    if (this.allocated() >= this.size) return
+    if (this.replenishing || !this.needsConnection()) return
 
     this.replenishing = true
     let failures = 0
     let lastError: Error | undefined
     try {
-      while (this.allocated() < this.size && !this.isClosed()) {
+      while (this.needsConnection()) {
         if (failures >= REPLENISH_MAX_ATTEMPTS) break
 
         try {
-          await this.createClient()
+          await this.createConn()
           lastError = undefined
           continue
         } catch (err) {
@@ -392,16 +552,11 @@ export class ConnectionPool {
           if (this.isClosed()) break
           // Log only the first failure of this round; the rest is summarised.
           if (failures === 1) {
-            console.error(
-              `[SSHPool] Failed to create replacement connection: ${lastError.message}`
-            )
+            console.error(`[SSHPool] Failed to open SSH connection: ${lastError.message}`)
           }
           if (failures >= REPLENISH_MAX_ATTEMPTS) break
 
-          const delay = Math.min(
-            CONNECTION_RETRY_DELAY_MS * 2 ** (failures - 1),
-            REPLENISH_MAX_DELAY_MS
-          )
+          const delay = Math.min(CONNECTION_RETRY_DELAY_MS * 2 ** (failures - 1), REPLENISH_MAX_DELAY_MS)
           await this.sleep(delay)
         }
       }
@@ -410,10 +565,8 @@ export class ConnectionPool {
     }
 
     if (lastError && failures >= REPLENISH_MAX_ATTEMPTS && !this.isClosed()) {
-      console.error(
-        `[SSHPool] giving up replenishing after ${failures} attempts: ${lastError.message}`
-      )
-      if (this.clients.length === 0) {
+      console.error(`[SSHPool] giving up replenishing after ${failures} attempts: ${lastError.message}`)
+      if (this.conns.length === 0) {
         this.rejectQueue(
           new SSHTransportError(
             `Remote Code: lost every SSH connection to ${this.config.host}:${this.config.port} and could not ` +
@@ -425,23 +578,11 @@ export class ConnectionPool {
     }
   }
 
-  private async replenishOne(): Promise<void> {
-    if (this.isClosed() || this.status === "failed") return
-    if (this.allocated() >= this.size) return
-    try {
-      await this.createClient()
-    } catch (err) {
-      if (this.isClosed()) return
-      console.error(
-        `[SSHPool] Failed to replace connection: ${(err as Error).message}`
-      )
-      // If that was the last chance for queued waiters, fall back to the
-      // bounded replenish loop, which rejects them if it gives up.
-      if (this.clients.length === 0 && this.queue.length > 0) this.replenish().catch(() => {})
-    }
-  }
-
-  async acquire(options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Client> {
+  /**
+   * Reserve one channel slot on some connection (opening another connection
+   * when all are full and the cap allows). Pair with `releaseSlot()`.
+   */
+  async acquireSlot(options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Slot> {
     const { signal } = options
     if (this.isClosed()) throw new Error("Connection pool destroyed")
     if (signal?.aborted) throw abortError(signal)
@@ -450,15 +591,9 @@ export class ConnectionPool {
     if (this.isClosed()) throw new Error("Connection pool destroyed")
     if (signal?.aborted) throw abortError(signal)
 
-    // Opportunistically replenish if pool is undersized
-    if (this.allocated() < this.size) {
-      this.replenish().catch(() => {})
-    }
-
-    const free = this.clients.find((c) => !this.busy.has(c))
-    if (free) {
-      this.busy.add(free)
-      return free
+    if (this.queue.length === 0) {
+      const free = this.freeConn()
+      if (free) return this.takeSlot(free)
     }
 
     const timeoutMs =
@@ -466,15 +601,15 @@ export class ConnectionPool {
         ? options.timeoutMs
         : DEFAULT_ACQUIRE_TIMEOUT_MS
 
-    return new Promise<Client>((resolve, reject) => {
+    return new Promise<Slot>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer)
         signal?.removeEventListener("abort", onAbort)
       }
       const entry: QueueEntry = {
-        resolve: (client) => {
+        resolve: (slot) => {
           cleanup()
-          resolve(client)
+          resolve(slot)
         },
         reject: (err) => {
           cleanup()
@@ -487,10 +622,13 @@ export class ConnectionPool {
       }
       const timer = setTimeout(() => {
         dequeue()
+        const busy = this.conns.reduce((n, c) => n + c.slots.size, 0)
+        const capacity = this.conns.reduce((n, c) => n + c.limit, 0)
         entry.reject(
           new Error(
             `Remote Code: timed out after ${timeoutMs}ms waiting for a free SSH session ` +
-              `(${this.busy.size}/${this.clients.length} busy, ${this.size} max)`
+              `(${busy}/${capacity} channels busy on ${this.conns.length} connection(s), ` +
+              `${this.maxConnections} max)`
           )
         )
       }, timeoutMs)
@@ -500,35 +638,226 @@ export class ConnectionPool {
       }
       signal?.addEventListener("abort", onAbort, { once: true })
       this.queue.push(entry)
+      // Queued first, so replenish() sees the demand.
+      this.processQueue()
     })
   }
 
-  release(client: Client): void {
-    this.busy.delete(client)
+  /** Give a slot back (idempotent). */
+  releaseSlot(slot: Slot): void {
+    slot.conn.slots.delete(slot.ticket)
     this.processQueue()
   }
 
-  /** Evict a problematic connection and trigger replacement. */
-  evictAndReplace(client: Client): void {
-    const wasLive = this.clients.includes(client)
-    this.removeClient(client)
-    destroyClient(client)
-    if (wasLive || this.allocated() < this.size) this.replenishOne().catch(() => {})
+  /**
+   * The server refused the channel of `slot`. The server answers channel
+   * opens in order, so the channels it was holding are the slots requested
+   * before this one: that count is its real limit (later requests, still
+   * unanswered, are not). Returns false when nothing else was open, i.e. the
+   * refusal is not a limit.
+   */
+  noteRefusal(slot: Slot, err: Error): boolean {
+    const conn = slot.conn
+    let others = 0
+    for (const t of conn.slots) if (t < slot.ticket) others++
+    if (others < 1) return false
+    if (others < conn.limit) {
+      console.error(
+        `[SSHPool] server refused SSH channel ${others + 1} on one connection ` +
+          `(${err.message}); limiting it to ${others} concurrent channels (sshd MaxSessions?)`
+      )
+      conn.limit = others
+    }
+    // New connections go to the same sshd: start them at the learned limit.
+    this.maxChannels = Math.min(this.maxChannels, others)
+    return true
   }
 
-  private discardClients(): void {
-    for (const client of this.clients) {
-      try {
-        client.end()
-      } catch {
-        /* ignore */
-      }
-      // end() waits for the server; do not let an unresponsive one keep the socket.
-      const t = setTimeout(() => destroyClient(client), 1_000)
-      t.unref?.()
+  /** A connection that failed before a channel even opened is presumed dead. */
+  evict(conn: Conn, reason: Error): void {
+    this.dropConn(conn, reason)
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* persistent SFTP                                                          */
+  /* ------------------------------------------------------------------------ */
+
+  private liveSftp(): SftpSession | undefined {
+    for (const conn of this.conns) {
+      const s = conn.sftp
+      if (s && !s.dead && !s.retired && !conn.dead) return s
     }
-    this.clients = []
-    this.busy.clear()
+    return undefined
+  }
+
+  /** A user reference on the pool's SFTP session, opening it when needed. */
+  async leaseSftp(options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<SftpSession> {
+    const { signal } = options
+    let refusals = 0
+    let openFailures = 0
+    for (;;) {
+      if (this.isClosed()) throw new Error("Connection pool destroyed")
+      if (signal?.aborted) throw abortError(signal, "file operation")
+      await this.ready
+      if (this.isClosed()) throw new Error("Connection pool destroyed")
+
+      const live = this.liveSftp()
+      if (live) {
+        live.users++
+        return live
+      }
+
+      const opening = this.conns.find((c) => c.sftpOpening)?.sftpOpening
+      if (opening) {
+        try {
+          await raceAbort(opening, signal, "file operation")
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err
+          if (++openFailures >= 2) throw err
+        }
+        continue
+      }
+
+      const slot = await this.acquireSlot(options)
+      if (this.liveSftp() || slot.conn.dead) {
+        this.releaseSlot(slot)
+        continue
+      }
+      try {
+        const session = await raceAbort(this.openSftp(slot), signal, "file operation")
+        session.users++
+        return session
+      } catch (err) {
+        // openSftp() released the slot on failure; an abort leaves the opening
+        // session to be adopted by the next caller.
+        if ((err as Error).name === "AbortError") throw err
+        if (isChannelOpenRefusal(err) && ++refusals < MAX_CHANNEL_REFUSALS) continue
+        throw err
+      }
+    }
+  }
+
+  /** Open the SFTP subsystem in `slot`. */
+  private openSftp(slot: Slot): Promise<SftpSession> {
+    const conn = slot.conn
+    const opening = new Promise<SftpSession>((resolve, reject) => {
+      let done = false
+      const fail = (err: Error) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        if (isChannelOpenRefusal(err) && !this.noteRefusal(slot, err)) {
+          err = new SSHTransportError(`server refused the SFTP channel: ${err.message}`, { cause: err })
+        }
+        this.releaseSlot(slot)
+        reject(err)
+      }
+      const timer = setTimeout(() => {
+        fail(new SSHTransportError(`SFTP session did not open within ${SFTP_OPEN_TIMEOUT_MS}ms`))
+      }, SFTP_OPEN_TIMEOUT_MS)
+      try {
+        conn.client.sftp((err: Error | undefined, sftp: SFTPWrapper) => {
+          if (done) {
+            // Late session after a timeout: do not leak the channel.
+            try {
+              sftp?.end()
+            } catch {
+              /* ignore */
+            }
+            return
+          }
+          if (err) {
+            fail(err)
+            return
+          }
+          done = true
+          clearTimeout(timer)
+          const session: SftpSession = { conn, slot, sftp, users: 0, dead: false, retired: false, inflight: new Set() }
+          // Many calls share this channel; tools may attach per-call listeners.
+          sftp.setMaxListeners(0)
+          // ssh2 removes its own channel `error` listener once the session is
+          // ready; without ours a fatal SFTP error would be an uncaught
+          // 'error' event and take the whole OpenCode process down. Kept
+          // attached for good, so late errors are swallowed too.
+          sftp.on("error", (e: Error) => {
+            this.closeSftpSession(session, new SSHTransportError(`SFTP channel error: ${e.message}`, { cause: e }))
+          })
+          sftp.on("close", () => {
+            this.closeSftpSession(session, new SSHTransportError("SFTP channel closed unexpectedly (connection lost?)"))
+          })
+          if (conn.dead || this.isClosed()) {
+            this.closeSftpSession(session, new SSHTransportError("SSH connection closed"))
+            reject(new SSHTransportError("SSH connection closed while opening SFTP"))
+            return
+          }
+          conn.sftp = session
+          resolve(session)
+        })
+      } catch (err) {
+        fail(err as Error)
+      }
+    })
+    conn.sftpOpening = opening
+    const clear = () => {
+      if (conn.sftpOpening === opening) conn.sftpOpening = undefined
+    }
+    opening.then(clear, clear)
+    return opening
+  }
+
+  /** Tear an SFTP channel down: reject its in-flight calls and free its slot. */
+  closeSftpSession(session: SftpSession, reason: Error): void {
+    if (session.dead) return
+    session.dead = true
+    const conn = session.conn
+    if (conn.sftp === session) conn.sftp = undefined
+    const inflight = Array.from(session.inflight)
+    session.inflight.clear()
+    for (const reject of inflight) reject(reason)
+    try {
+      session.sftp.end()
+    } catch {
+      /* ignore */
+    }
+    this.releaseSlot(session.slot)
+  }
+
+  /** Stop handing out `session`; it closes when its last user leaves. */
+  retireSftp(session: SftpSession): void {
+    session.retired = true
+    if (session.users === 0) {
+      this.closeSftpSession(session, new SSHTransportError("SFTP channel retired"))
+    }
+  }
+
+  releaseSftp(session: SftpSession): void {
+    session.users = Math.max(0, session.users - 1)
+    if (session.retired && session.users === 0) {
+      this.closeSftpSession(session, new SSHTransportError("SFTP channel retired"))
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+
+  private endClient(client: Client): void {
+    try {
+      client.end()
+    } catch {
+      /* ignore */
+    }
+    // end() waits for the server; do not let an unresponsive one keep the socket.
+    const t = setTimeout(() => destroyClient(client), 1_000)
+    t.unref?.()
+  }
+
+  private discardConns(reason: Error): void {
+    const conns = this.conns
+    this.conns = []
+    for (const conn of conns) {
+      conn.dead = true
+      if (conn.sftp) this.closeSftpSession(conn.sftp, reason)
+      this.endClient(conn.client)
+    }
   }
 
   /** Cancel connections still handshaking so close() does not hang. */
@@ -551,7 +880,7 @@ export class ConnectionPool {
     this.stopHealthCheck()
     this.cancelSleep()
     this.cancelPendingConnects()
-    this.discardClients()
+    this.discardConns(new Error("Connection pool closed"))
     this.rejectQueue(new Error("Connection pool closed"))
   }
 }
@@ -574,21 +903,30 @@ function poolNumber(
   return fallback
 }
 
-export async function createSSHPool(config: RemoteConfig): Promise<SSHPool> {
-  // Pool sizing is a plugin option now; the REMOTE_POOL_* env
-  // vars survive only as a fallback for the legacy test harnesses.
-  const commandPoolSize = poolNumber(config.pool?.command, "REMOTE_POOL_COMMAND_SIZE", 3, 1)
-  const filePoolSize = poolNumber(config.pool?.file, "REMOTE_POOL_FILE_SIZE", 2, 1)
-  const staggerMs = poolNumber(config.pool?.stagger, "REMOTE_POOL_STAGGER_MS", 0, 0)
-  const commandPool = new ConnectionPool(config, commandPoolSize, staggerMs)
-  const filePool = new ConnectionPool(config, filePoolSize, staggerMs)
+/**
+ * Open the transport for one target: a single SSH connection (connected
+ * before this resolves, so auth and host-key errors surface here) that
+ * multiplexes exec channels and one persistent SFTP session.
+ *
+ * The legacy `config.pool.command`/`config.pool.file` sizes no longer open
+ * connections up front; the larger of the two caps how many connections the
+ * pool may open lazily when channels run out. `pool.stagger` is unused.
+ */
+export async function createSSHPool(config: RemoteConfig, options: SSHPoolOptions = {}): Promise<SSHPool> {
+  const command = poolNumber(config.pool?.command, "REMOTE_POOL_COMMAND_SIZE", 3, 1)
+  const file = poolNumber(config.pool?.file, "REMOTE_POOL_FILE_SIZE", 4, 1)
+  const pool = new ConnectionPool(config, {
+    maxConnections: options.maxConnections ?? Math.max(command, file),
+    ...(options.maxChannelsPerConnection !== undefined
+      ? { maxChannelsPerConnection: options.maxChannelsPerConnection }
+      : {}),
+  })
 
   try {
-    await Promise.all([commandPool.ready, filePool.ready])
+    await pool.ready
   } catch (err) {
-    // Startup failed: never leak the pools that did come up (sockets + timers).
-    await commandPool.close().catch(() => {})
-    await filePool.close().catch(() => {})
+    // Startup failed: never leak sockets or timers.
+    await pool.close().catch(() => {})
     throw err
   }
 
@@ -600,31 +938,28 @@ export async function createSSHPool(config: RemoteConfig): Promise<SSHPool> {
         // Deprecated POSIX-only fallback: the dialects own cwd handling now.
         shellCommand = `cd ${quoteShell(options.cwd)} && ${command}`
       }
-      return execOnPool(commandPool, shellCommand, options)
+      return execOnPool(pool, shellCommand, options)
     },
 
     async withSftp<T>(fn: (sftp: SFTPWrapper) => Promise<T>, options: SftpOptions = {}): Promise<T> {
       const attempts = options.idempotent ? 2 : 1
       let lastError: Error | undefined
       for (let attempt = 0; attempt < attempts; attempt++) {
-        const client = await filePool.acquire({
+        const session = await pool.leaseSftp({
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.acquireTimeout !== undefined ? { timeoutMs: options.acquireTimeout } : {}),
         })
         try {
-          return await sftpOnClient(client, fn, options)
+          return await runOnSftp(pool, session, fn, options)
         } catch (err) {
           lastError = err as Error
-          if (isConnectionError(lastError)) {
-            filePool.evictAndReplace(client)
-            if (attempt + 1 < attempts && !options.signal?.aborted) {
-              await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
-              continue
-            }
+          if (isConnectionError(lastError) && attempt + 1 < attempts && !options.signal?.aborted) {
+            await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
+            continue
           }
           throw lastError
         } finally {
-          filePool.release(client)
+          pool.releaseSftp(session)
         }
       }
       throw lastError!
@@ -633,20 +968,17 @@ export async function createSSHPool(config: RemoteConfig): Promise<SSHPool> {
     async close() {
       if (closed) return
       closed = true
-      await Promise.all([commandPool.close(), filePool.close()])
+      await pool.close()
     },
   }
 }
 
-/**
- * One SFTP session for one `fn` call. ssh2 removes its own channel `error`
- * listener once the session is ready, so without ours a fatal SFTP error would
- * be an uncaught `'error'` event and take the whole OpenCode process down.
- */
-export function sftpOnClient<T>(
-  client: Client,
+/** One `withSftp` call on the shared session, bounded by its own timeout/abort. */
+function runOnSftp<T>(
+  pool: ConnectionPool,
+  session: SftpSession,
   fn: (sftp: SFTPWrapper) => Promise<T>,
-  options: SftpOptions = {}
+  options: SftpOptions
 ): Promise<T> {
   const { signal } = options
   const timeoutMs =
@@ -658,65 +990,36 @@ export function sftpOnClient<T>(
       reject(abortError(signal, "file operation"))
       return
     }
+    if (session.dead) {
+      reject(new SSHTransportError("SFTP channel closed unexpectedly (connection lost?)"))
+      return
+    }
     let settled = false
-    let sftp: SFTPWrapper | undefined
     const settle = (action: () => void) => {
       if (settled) return
       settled = true
-      clearTimeout(openTimer)
       clearTimeout(opTimer)
       signal?.removeEventListener("abort", onAbort)
-      try {
-        sftp?.end()
-      } catch {
-        /* ignore */
-      }
+      session.inflight.delete(onChannelLoss)
       action()
     }
-    const openTimer = setTimeout(() => {
-      settle(() => reject(new SSHTransportError(`SFTP session did not open within ${SFTP_OPEN_TIMEOUT_MS}ms`)))
-    }, SFTP_OPEN_TIMEOUT_MS)
+    const onChannelLoss = (err: Error) => settle(() => reject(err))
+    session.inflight.add(onChannelLoss)
     const opTimer = setTimeout(() => {
       settle(() => reject(new SSHTransportError(`SFTP operation timed out after ${timeoutMs}ms`)))
+      // The channel (or sftp-server) may be wedged: let its other calls finish,
+      // but route new ones to a fresh channel.
+      pool.retireSftp(session)
     }, timeoutMs)
     const onAbort = () => settle(() => reject(abortError(signal, "file operation")))
     signal?.addEventListener("abort", onAbort, { once: true })
 
-    const onSftp = (err: Error | undefined, session: SFTPWrapper) => {
-      if (settled) {
-        // Late session after timeout/abort: do not leak the channel.
-        try {
-          session?.end()
-        } catch {
-          /* ignore */
-        }
-        return
-      }
-      if (err) {
-        settle(() => reject(err))
-        return
-      }
-      clearTimeout(openTimer)
-      sftp = session
-      // Kept attached after settling, so a late error is still swallowed.
-      session.on("error", (e: Error) => {
-        settle(() => reject(new SSHTransportError(`SFTP channel error: ${e.message}`, { cause: e })))
-      })
-      session.on("close", () => {
-        settle(() => reject(new SSHTransportError("SFTP channel closed unexpectedly (connection lost?)")))
-      })
-      Promise.resolve()
-        .then(() => fn(session))
-        .then(
-          (value) => settle(() => resolve(value)),
-          (e) => settle(() => reject(e))
-        )
-    }
-    try {
-      client.sftp(onSftp)
-    } catch (err) {
-      settle(() => reject(err as Error))
-    }
+    Promise.resolve()
+      .then(() => fn(session.sftp))
+      .then(
+        (value) => settle(() => resolve(value)),
+        (e) => settle(() => reject(e))
+      )
   })
 }
 
@@ -725,44 +1028,52 @@ async function execOnPool(
   command: string,
   options: PoolExecOptions
 ): Promise<PoolExecResult> {
-  let lastError: Error | undefined
+  let transportRetries = 0
+  let refusals = 0
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (;;) {
     if (options.signal?.aborted) throw abortError(options.signal, "command")
-    const client = await pool.acquire({
+    const slot = await pool.acquireSlot({
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.acquireTimeout !== undefined ? { timeoutMs: options.acquireTimeout } : {}),
     })
     let channelOpened = false
     try {
-      return await execOnClient(client, command, {
+      return await execOnClient(slot.conn.client, command, {
         ...options,
         onChannelOpen: () => {
           channelOpened = true
         },
       })
     } catch (err) {
-      lastError = err as Error
-      if (isConnectionError(lastError)) {
-        console.log(
-          `[SSHPool] Connection error on attempt ${attempt + 1}: ${lastError.message}`
-        )
-        pool.evictAndReplace(client)
+      const error = err as Error
+      // A refused channel never ran the command: retry on another slot.
+      if (!channelOpened && isChannelOpenRefusal(error)) {
+        if (!pool.noteRefusal(slot, error)) {
+          throw new SSHTransportError(`server refused to open an SSH channel: ${error.message}`, { cause: error })
+        }
+        if (++refusals < MAX_CHANNEL_REFUSALS) continue
+        throw error
+      }
+      if (isConnectionError(error)) {
+        console.log(`[SSHPool] Connection error on attempt ${transportRetries + 1}: ${error.message}`)
+        // Failing before any channel opened means the connection itself is
+        // gone (a mid-command drop is handled by the connection's close event,
+        // without disturbing the other channels it carries).
+        if (!channelOpened) pool.evict(slot.conn, error)
         // Only retry when the command provably never started: re-running a
         // non-idempotent command after a mid-command drop is not safe.
-        if (attempt === 0 && !channelOpened && !options.signal?.aborted) {
+        if (transportRetries === 0 && !channelOpened && !options.signal?.aborted) {
+          transportRetries++
           await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
           continue
         }
       }
-
-      throw lastError
+      throw error
     } finally {
-      pool.release(client)
+      pool.releaseSlot(slot)
     }
   }
-
-  throw lastError!
 }
 
 /** Collects at most `max` bytes, keeping the head; later bytes are discarded. */
@@ -1005,38 +1316,147 @@ export function isConnectionError(err: unknown): boolean {
   )
 }
 
-/**
- * Build ssh2 algorithms config from OpenSSH -o options.
- * CentOS 6 and other legacy systems need ssh-rsa (SHA-1) enabled.
- */
-function buildAlgorithms(extraOptions: string[]): any {
-  const serverHostKey = [
-    "ssh-ed25519",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "rsa-sha2-512",
-    "rsa-sha2-256",
-    "ssh-rsa",
-  ]
+/** ssh2's default host-key preference, plus `ssh-rsa` (SHA-1) for CentOS 6-era servers. */
+const DEFAULT_HOST_KEY_ALGORITHMS = [
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "rsa-sha2-512",
+  "rsa-sha2-256",
+  "ssh-rsa",
+]
 
-  // Parse HostKeyAlgorithms from extraOptions
-  // Format: extraOptions = ["-o", "HostKeyAlgorithms=+ssh-rsa", ...]
-  for (let i = 0; i < extraOptions.length; i++) {
-    const opt = extraOptions[i]
-    if (opt.startsWith("HostKeyAlgorithms=")) {
-      const value = opt.slice("HostKeyAlgorithms=".length)
-      if (value.startsWith("+")) {
-        const algo = value.slice(1)
-        if (!serverHostKey.includes(algo)) {
-          serverHostKey.push(algo)
-        }
-      } else {
-        // Replace entire list
-        return { serverHostKey: value.split(",") }
-      }
+/** OpenSSH pattern (`*`, `?`) → anchored RegExp. */
+function algorithmPattern(pattern: string): RegExp {
+  const source = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
+  return new RegExp(`^${source}$`)
+}
+
+/**
+ * ssh2 `algorithms` config from OpenSSH `-o HostKeyAlgorithms=…`, with
+ * OpenSSH's semantics: the first occurrence wins (keyword case-insensitive),
+ * and the value is a comma-separated list that replaces the default, or with
+ * a leading `+` is appended to it, `-` is removed from it (wildcards allowed)
+ * or `^` is moved to its front.
+ */
+export function buildAlgorithms(extraOptions: readonly string[]): { serverHostKey: string[] } {
+  const raw = parseSshOptions(extraOptions).get("hostkeyalgorithms")
+  const defaults = DEFAULT_HOST_KEY_ALGORITHMS.slice()
+  if (raw === undefined || raw.trim() === "") return { serverHostKey: defaults }
+
+  const op = /^[+\-^]/.test(raw) ? raw[0] : ""
+  const list = (op ? raw.slice(1) : raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "")
+  let result: string[]
+  switch (op) {
+    case "+":
+      result = [...defaults, ...list.filter((a) => !defaults.includes(a))]
+      break
+    case "-": {
+      const patterns = list.map(algorithmPattern)
+      result = defaults.filter((a) => !patterns.some((p) => p.test(a)))
+      break
     }
+    case "^":
+      result = [...list, ...defaults.filter((a) => !list.includes(a))]
+      break
+    default:
+      result = list
+  }
+  result = result.filter((a, i) => result.indexOf(a) === i)
+  if (result.length === 0) {
+    console.warn(`[SSHPool] HostKeyAlgorithms=${raw} leaves no algorithm; using the defaults`)
+    return { serverHostKey: defaults }
+  }
+  return { serverHostKey: result }
+}
+
+/* -------------------------------------------------------------------------- */
+/* shared, ref-counted pools                                                  */
+/* -------------------------------------------------------------------------- */
+
+interface SharedEntry {
+  pool: Promise<SSHPool>
+  refs: number
+}
+
+const sharedPools = new Map<string, SharedEntry>()
+
+/**
+ * Identity of a transport: two configs with the same key may share one pool.
+ * Covers the endpoint, user, credentials (a SHA-256 digest, so no secret is
+ * kept in the key), the agent socket in effect, every `-o` option (host-key
+ * checking, known_hosts files, algorithms, keepalives) and the pool limits.
+ */
+export function sharedPoolKey(config: RemoteConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const identity = {
+    host: config.host,
+    port: config.port,
+    user: config.user,
+    identity: config.identity ?? null,
+    password: config.password ?? null,
+    agentSocket: config.identity || config.password ? null : (config.agentSocket ?? env["SSH_AUTH_SOCK"] ?? null),
+    extraOptions: config.extraOptions ?? [],
+    pool: config.pool ? { command: config.pool.command, file: config.pool.file } : null,
+  }
+  const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex")
+  return `${config.user}@${config.host}:${config.port}#${digest.slice(0, 32)}`
+}
+
+/**
+ * Share one pool between every user of the same `key` (see `sharedPoolKey`).
+ * The first caller's `factory` creates it; each caller gets its own handle
+ * whose `close()` drops that caller's reference (idempotently), and the pool
+ * itself closes when the last handle is closed. A failed `factory` is not
+ * cached: every caller waiting on it gets the error, the next one retries.
+ */
+export async function acquireSharedPool(key: string, factory: () => Promise<SSHPool>): Promise<SSHPool> {
+  let entry = sharedPools.get(key)
+  if (!entry) {
+    const created: SharedEntry = { pool: factory(), refs: 0 }
+    entry = created
+    sharedPools.set(key, created)
+    created.pool.catch(() => {
+      if (sharedPools.get(key) === created) sharedPools.delete(key)
+    })
+  }
+  const current = entry
+  current.refs++
+  let pool: SSHPool
+  try {
+    pool = await current.pool
+  } catch (err) {
+    current.refs--
+    throw err
   }
 
-  return { serverHostKey }
+  let released = false
+  const release = async (): Promise<void> => {
+    if (released) return
+    released = true
+    current.refs--
+    if (current.refs <= 0) {
+      if (sharedPools.get(key) === current) sharedPools.delete(key)
+      await pool.close()
+    }
+  }
+  return {
+    exec(command, options) {
+      if (released) return Promise.reject(new Error("Connection pool closed"))
+      return pool.exec(command, options)
+    },
+    withSftp(fn, options) {
+      if (released) return Promise.reject(new Error("Connection pool closed"))
+      return pool.withSftp(fn, options)
+    },
+    close: release,
+  }
+}
+
+/** Number of live references to the shared pool `key` (0 when none); for tests and status. */
+export function sharedPoolRefs(key: string): number {
+  return sharedPools.get(key)?.refs ?? 0
 }

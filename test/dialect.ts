@@ -3,7 +3,7 @@
  *
  * Covers the POSIX `cd -- <quoted> || exit $?` prelude (executed with the
  * local /bin/sh), login-shell handling, the validated PS 5.1 template,
- * `-EncodedCommand`, the staged-script fallback and its cleanup, code page
+ * `-EncodedCommand`, the stdin form for oversized scripts, code page
  * decoding and the CLIXML scrubbing that PowerShell's error stream forces on us.
  *
  *   npm run build && npx tsx test/dialect.ts      # exit 0 = all PASS
@@ -60,7 +60,7 @@ function decodeEncodedCommand(command: string) {
 
 const PS_PREFIX = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "
 const PWSH_PREFIX = "pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "
-const LONG_SCRIPT = "Write-Output 'padding line for the staging path'\n".repeat(400)
+const LONG_SCRIPT = "Write-Output 'padding line for the stdin path'\n".repeat(400)
 
 // ===========================================================================
 // POSIX
@@ -265,74 +265,58 @@ await check("windows buildCommand: short script stays on -EncodedCommand", async
   assert.ok(!staged.command.includes("-File"))
 })
 
-await check("windows buildCommand: long script is staged with -File, self-deletes and is cleaned up", async () => {
-  const { uploads, unlinks, deps } = fakeDeps()
+await check("windows buildCommand: long script goes over stdin to a fixed -EncodedCommand bootstrap (H6)", async () => {
+  const { uploads, deps } = fakeDeps()
+  // deps/tempDir are still accepted but nothing is staged on the remote disk.
   const d = createDialect("windows", { deps, tempDir: "C:/Users/x/AppData/Local/Temp" })
   const staged = await d.buildCommand(LONG_SCRIPT, { cwd: "C:/Users/x" })
-
-  assert.ok(!staged.command.includes("-EncodedCommand"), "long payload must not use -EncodedCommand")
-  assert.ok(/ -File "[^"]+\.ps1"$/.test(staged.command), `unexpected staged command: ${staged.command}`)
-
-  assert.equal(uploads.length, 1, "expected exactly one upload")
-  const { remotePath, content } = uploads[0]
-  // 128-bit random name.
-  assert.ok(/^C:\/Users\/x\/AppData\/Local\/Temp\/oc-[0-9a-f]{32}\.ps1$/.test(remotePath), remotePath)
-  // UTF-8 with BOM, or PS 5.1 would read the file in the ANSI code page.
-  assert.equal(content.charCodeAt(0), 0xfeff)
-  assert.ok(content.includes("Set-Location -LiteralPath 'C:/Users/x' -ErrorAction Stop"))
-  // The script removes itself as soon as PowerShell has parsed it.
-  assert.ok(
-    content.slice(1).startsWith("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"),
-    content.slice(0, 120)
-  )
-
-  assert.ok(staged.command.endsWith(`-File "${remotePath}"`), "command must reference the staged path")
-
-  assert.equal(typeof staged.cleanup, "function", "staged script must expose cleanup()")
-  await staged.cleanup()
-  assert.deepEqual(unlinks, [remotePath])
+  assert.equal(uploads.length, 0, "nothing may be uploaded")
+  assert.equal(staged.cleanup, undefined)
+  assert.ok(staged.command.startsWith(PS_PREFIX), staged.command.slice(0, 120))
+  assert.ok(staged.command.length - PS_PREFIX.length <= ENCODED_COMMAND_MAX_LENGTH, "bootstrap fits the command line")
+  assert.ok(!staged.command.includes("-File") && !/ -Command -/.test(staged.command), "no -File staging, no line-by-line -Command -")
+  assert.equal(typeof staged.stdin, "string")
+  // stdin carries base64(UTF-8(template)): ASCII-only, immune to the console code page.
+  assert.match(staged.stdin, /^[A-Za-z0-9+/=]+\n$/)
+  const template = Buffer.from(staged.stdin.trim(), "base64").toString("utf8")
+  assert.ok(template.startsWith("$ProgressPreference='SilentlyContinue'\n"), template.slice(0, 80))
+  assert.ok(template.includes("  Set-Location -LiteralPath 'C:/Users/x' -ErrorAction Stop\n"))
+  assert.ok(template.includes(LONG_SCRIPT), "script body must be embedded verbatim (no indentation)")
+  assert.ok(template.includes("[Console]::Error.WriteLine($_.Exception.Message)\n"), "plain-stderr catch kept")
+  assert.ok(template.trimEnd().endsWith("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"), "exit code propagation kept")
+  assert.ok(!template.includes("$PSCommandPath"), "no self-deleting staged file")
 })
 
-await check("windows buildCommand: unsafe staged path (quote/%/$/non-ASCII) uses an -EncodedCommand launcher", async () => {
-  for (const tempDir of ["C:/Users/o'brien %TEMP% $x/Temp", "C:/Users/张三/AppData/Local/Temp", "C:/a`b&c"]) {
-    const { uploads, deps } = fakeDeps()
-    const d = createDialect("windows", { deps, tempDir })
-    const staged = await d.buildCommand(LONG_SCRIPT)
-    assert.ok(staged.command.startsWith(PS_PREFIX), `unexpected staged command: ${staged.command.slice(0, 120)}`)
-    assert.ok(/^[A-Za-z0-9+/=]+$/.test(staged.command.slice(PS_PREFIX.length)), "command line must be pure base64")
-    const launcher = decodeEncodedCommand(staged.command)
-    const quoted = `'${uploads[0].remotePath.replace(/'/g, "''")}'`
-    assert.ok(launcher.includes(`try { & ${quoted} } catch {`), launcher)
-    assert.ok(launcher.trimEnd().endsWith("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"))
-    assert.ok(!/\nexit 0\s*$/.test(launcher), "launcher must not end with `exit 0`")
-  }
+await check("windows buildCommand: stdin bootstrap parses the whole script at once and fails loudly on empty stdin", async () => {
+  const staged = await windows.buildCommand(LONG_SCRIPT)
+  const bootstrap = decodeEncodedCommand(staged.command)
+  assert.ok(bootstrap.includes("$input"), "reads the redirected stdin pipeline")
+  assert.ok(bootstrap.includes("[Convert]::FromBase64String("), bootstrap)
+  assert.ok(bootstrap.includes("[Text.Encoding]::UTF8.GetString("), bootstrap)
+  assert.ok(bootstrap.includes("[ScriptBlock]::Create("), "parsed in one piece, not line by line")
+  assert.ok(/\nexit 1\n|  exit 1\n/.test(bootstrap), "empty stdin / parse errors exit non-zero")
+  assert.ok(bootstrap.includes("expected the PowerShell script on stdin"))
+  // Dot-sourced at top level so `exit N` in the template ends the process with N,
+  // and no trailing `exit 0` (it would discard unflushed output on PS 5.1).
+  assert.ok(bootstrap.trimEnd().endsWith(". $__ocScript"), bootstrap)
+  assert.ok(!/\nexit 0\s*$/.test(bootstrap))
+  // A pwsh dialect bootstraps with pwsh.exe.
+  const pwsh = await createDialect("windows", { pwsh: true }).buildCommand(LONG_SCRIPT)
+  assert.ok(pwsh.command.startsWith(PWSH_PREFIX))
 })
 
-await check("windows buildCommand: staging falls back to tempDirFallbacks when the upload fails", async () => {
-  const tried = []
-  const deps = {
-    async upload(remotePath) {
-      tried.push(remotePath)
-      if (remotePath.startsWith("D:/Temp/")) throw new Error("No such file")
-    },
-    async unlink() {},
-  }
-  const d = createDialect("windows", { deps, tempDir: "D:/Temp", tempDirFallbacks: ["C:/Users/x/AppData/Local/Temp", "C:/Users/x"] })
-  const staged = await d.buildCommand(LONG_SCRIPT)
-  assert.equal(tried.length, 2)
-  assert.ok(tried[1].startsWith("C:/Users/x/AppData/Local/Temp/oc-"), tried[1])
-  assert.ok(staged.command.endsWith(`-File "${tried[1]}"`), staged.command)
+await check("windows buildCommand: stdin payload keeps non-ASCII and hoisted using/#requires", async () => {
+  const script = "using namespace System.Text\n" + "Write-Output '中文 ünïcode'\n".repeat(400)
+  const staged = await windows.buildCommand(script)
+  assert.ok(staged.stdin, "expected the stdin form")
+  const template = Buffer.from(staged.stdin!, "base64").toString("utf8")
+  assert.ok(template.startsWith("using namespace System.Text\n$ProgressPreference="), template.slice(0, 80))
+  assert.ok(template.includes("Write-Output '中文 ünïcode'\n"))
 })
 
-await check("windows buildCommand: staging reports every failed dir", async () => {
-  const deps = {
-    async upload() {
-      throw new Error("denied")
-    },
-    async unlink() {},
-  }
-  const d = createDialect("windows", { deps, tempDir: "D:/Temp", tempDirFallbacks: ["C:/Users/x"] })
-  await assert.rejects(() => d.buildCommand(LONG_SCRIPT), /could not be staged in D:\/Temp, C:\/Users\/x: denied/)
+await check("windows buildCommand: short script has no stdin", async () => {
+  const staged = await windows.buildCommand("Write-Output hi")
+  assert.equal(staged.stdin, undefined)
 })
 
 await check("windows buildCommand: leading using/#requires are hoisted above the prelude, body stays verbatim", async () => {
@@ -349,35 +333,6 @@ await check("windows buildCommand: no hoisting when using appears later in the s
   const text = decodeEncodedCommand((await windows.buildCommand(script)).command)
   assert.ok(text.startsWith("$ProgressPreference="))
   assert.ok(text.includes("try {\nWrite-Output 1\nusing namespace X\n} catch {"))
-})
-
-await check("windows buildCommand: cleanup() swallows unlink errors", async () => {
-  const deps = {
-    async upload() {},
-    async unlink() {
-      throw new Error("permission denied")
-    },
-  }
-  const d = createDialect("windows", { deps, tempDir: "C:/T" })
-  const staged = await d.buildCommand(LONG_SCRIPT)
-  await staged.cleanup() // must not reject
-})
-
-await check("windows buildCommand: staging without deps throws", async () => {
-  const d = createDialect("windows", { tempDir: "C:/T" })
-  await assert.rejects(
-    () => d.buildCommand(LONG_SCRIPT),
-    /requires both "deps" \(upload\/unlink\) and "tempDir"/
-  )
-})
-
-await check("windows buildCommand: staging without tempDir throws", async () => {
-  const { deps } = fakeDeps()
-  const d = createDialect("windows", { deps })
-  await assert.rejects(
-    () => d.buildCommand(LONG_SCRIPT),
-    /requires both "deps" \(upload\/unlink\) and "tempDir"/
-  )
 })
 
 await check("windows decode: plain UTF-8 passthrough", () => {

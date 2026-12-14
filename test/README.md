@@ -82,10 +82,12 @@ the TypeScript runner are shipped as runtime dependencies.
 | `system-prompt` | V2 source metadata, custom agents, skills/Code Mode preservation, remote POSIX/Windows context, idempotence and conflicting hooks |
 | `remote-path` | POSIX/Windows paths, containment |
 | `tool-files` | Direct SFTP file tools: RMW locks, atomic writes, streaming `read`, `~`/Windows path resolution |
-| `dialect` | Command encoding, staging, cleanup, output decoding |
+| `dialect` | Command encoding, stdin form for oversized scripts, output decoding |
 | `glob-matcher`, `remote-walk` | Patterns, traversal/search budgets, SFTP errors |
 | `config-activate`, `plugin-entry` | Activation scope, defaults, entry resolution |
 | `ssh-pool-lifecycle` | Failed connections, queued waiters, cleanup and timers |
+| `ssh-pool-exec` | Exec stdin/signals/timeouts/caps, mid-command drops, SFTP failures |
+| `ssh-pool-mux` | One connection per pool, SFTP session reuse, `MaxSessions` fallback, shared pools |
 | `verify-mock-server` | Authentication, exec, SFTP round trips, path containment |
 | `plugin-smoke`, `plugin-smoke-windows` | Plugin registration; every remote tool executed end-to-end with permission assertions |
 | `spike-windows` | Standalone Windows transport checks; outside the runner |

@@ -46,7 +46,8 @@ async function until(cond: () => boolean, ms: number, label: string) {
 let serverCount = 0
 async function withPool(
   fn: (pool: Awaited<ReturnType<typeof createSSHPool>>, server: Awaited<ReturnType<typeof startMockServer>>) => Promise<string | void>,
-  sizes = { command: 1, file: 1 }
+  sizes = { command: 1, file: 1 },
+  poolOptions: Parameters<typeof createSSHPool>[1] = {}
 ) {
   const server = await startMockServer({ rootDir: path.join(TMP, `remote-${serverCount++}`), pipeStdin: true })
   const pool = await createSSHPool({
@@ -56,7 +57,7 @@ async function withPool(
     password: server.password,
     extraOptions: ["-o", `UserKnownHostsFile=${server.knownHostsFile}`],
     pool: { ...sizes, stagger: 0 },
-  } as never)
+  } as never, poolOptions)
   try {
     return await fn(pool, server)
   } finally {
@@ -192,7 +193,7 @@ try {
       await assert.rejects(queued, { name: "AbortError" })
       assert.equal((await holder).exitCode, 0)
       assert.equal((await pool.exec("echo free")).stdout, "free\n")
-    })
+    }, undefined, { maxChannelsPerConnection: 1 })
   )
 
   await check("SFTP: channel loss mid-operation rejects (no hang, no crash), pool recovers", () =>
@@ -216,7 +217,7 @@ try {
     })
   )
 
-  await check("SFTP: per-call timeout rejects and evicts the connection", () =>
+  await check("SFTP: per-call timeout rejects and retires the channel", () =>
     withPool(async (pool) => {
       const started = Date.now()
       await assert.rejects(

@@ -314,9 +314,10 @@ async function testCloseIsIdempotentAndTerminal(server) {
 async function testQueuedWaiterRejectedOnClose(server) {
   const { createSSHPool } = await loadPool()
 
-  // Single command connection (makeConfig default): the second exec queues.
+  // One connection with one channel: the second exec queues.
   const pool = await createSSHPool(
-    makeConfig(server.port, { password: server.password, user: server.user })
+    makeConfig(server.port, { password: server.password, user: server.user }),
+    { maxChannelsPerConnection: 1 }
   )
   try {
     const execsBefore = server.stats.execs

@@ -151,6 +151,6 @@ workspace go through OpenCode's permission system.
 
 Commands and file operations use the SSH account's permissions. No remote agent
 is installed, but commands can change remote state; oversized PowerShell scripts
-are temporarily staged over SFTP and removed afterward. Debug logging omits
+are sent over the command's stdin, so nothing is written to the remote disk. Debug logging omits
 passwords and private-key paths. See the [SSH reference](configuration.md#ssh-connection)
 for the current host-verification and option-handling limitations.
