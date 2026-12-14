@@ -310,7 +310,7 @@ export async function runPluginSmokeWindows(opts: {
    * `platform` stays unset -> detection is exercised (§6.4).
    */
   const baseOptions = {
-    ssh: `ssh -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
+    ssh: `ssh -F none -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
     workdir: WORKDIR,
     password,
     mirror: mirrorRoot,

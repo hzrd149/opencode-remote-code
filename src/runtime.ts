@@ -18,8 +18,9 @@ const REMOTE_HELP = [
   "reconnect reuses this session's last target (kept across restarts, forks and moves); flags override parts of it.",
   "Unset values come from the plugin options; otherwise the user is the local OS user, the port 22 and the workdir the",
   "remote login home. Flags accept --flag VALUE or --flag=VALUE. Relative --key/--agent-socket paths resolve against",
-  "the session directory. Quote paths containing spaces. Ports require --port; IPv6 may be bare or bracketed.",
-  "No shell expansion is performed. Passwords are only accepted through the runtime RPC.",
+  "the session directory. Quote paths containing spaces. A backslash is literal (C:\\Users\\me works unquoted) except",
+  "before a space or quote. Ports require --port; IPv6 may be bare or bracketed. ~/.ssh/config Host aliases work.",
+  "No shell expansion is performed. Passwords and key passphrases are only accepted through the runtime RPC.",
 ].join("\n")
 
 type Backend = Awaited<ReturnType<typeof createRemoteBackend>>
@@ -683,8 +684,10 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
               if (!Object.hasOwn(RuntimeTargetSchema.properties, key)) throw new Error(`Unknown target field: ${key}`)
               if (key === "port" ? typeof value !== "number" : typeof value !== "string") throw new Error(`Invalid target field: ${key}`)
             }
-            // Passwords should use RPC, not persisted command text.
-            if ("password" in target) throw new Error("Pass passwords through the runtime RPC, not slash-command text")
+            // Secrets should use RPC, not persisted command text.
+            if ("password" in target || "passphrase" in target) {
+              throw new Error("Pass passwords and key passphrases through the runtime RPC, not slash-command text")
+            }
             // connect/disconnect post their own transition markers.
             await api.connect({ sessionID, target })
             return

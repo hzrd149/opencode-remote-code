@@ -84,7 +84,7 @@ function makeMockContext({ port, user, password }) {
   const ctx = {
     options: {
       // Host-key verification stays on: the mock server writes a known_hosts file.
-      ssh: `ssh -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
+      ssh: `ssh -F none -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
       workdir: "/",
       password,
     },

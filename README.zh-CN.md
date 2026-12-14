@@ -49,7 +49,7 @@ pnpm run build
 
 这样即可在各个项目中使用 `/remote`。会话初始使用本地工具，连接前不会建立 SSH。
 此全局运行时配置不要设置 `ssh`、`host` 或 `activateIn`。
-OpenCode 会自动重新加载配置，必要时使用 `/reload`。
+OpenCode 会自动重新加载配置变更，必要时使用 `/reload`。
 
 ### 3. 将当前会话切换到 SSH
 
@@ -62,64 +62,80 @@ OpenCode 会自动重新加载配置，必要时使用 `/reload`。
 
 连接后，**当前会话**的文件和 shell 工具在远端执行。用户名默认为运行 OpenCode
 服务的本地操作系统用户，工作目录默认为通过 SFTP 获取的远端登录主目录。
-其他会话不受影响。若需指定用户、项目和私钥，先断开再连接：
+其他会话不受影响。若需指定用户和项目，先断开再连接：
 
 ```text
 /remote disconnect
 /remote connect alice@server.example --workdir /srv/project --key ~/.ssh/id_ed25519
 ```
 
-在同一会话继续聊天即可操作远端。切回本地：
+用 `/remote disconnect` 切回本地工具；用 `/remote reconnect` 重新连接上次的目标。
+更换目标时先断开。主机可以是 `~/.ssh/config` 中的别名（包括 `ProxyJump`）。
+Windows 目标的工作目录可使用 `C:/Users/alice/project`。省略 `--key` 时使用
+OpenCode 服务可访问的 SSH agent。全部参数见[连接参数](docs/usage.md#connection-arguments)。
 
-```text
-/remote disconnect
-```
+**服务器的主机密钥必须事先受信任**：先用 `ssh` 连接一次，或将 `ssh-keyscan`
+的输出追加到 `~/.ssh/known_hosts`（见[主机密钥验证](docs/configuration.md#host-key-verification)）。
 
-更换目标时先断开，再执行新的 `/remote connect`。Windows 工作目录可以使用
-`C:/Users/alice/project`。省略 `--key` 时使用 OpenCode 服务可访问的 SSH agent，
-也可通过 `--agent-socket /path/to/agent` 显式指定。两者不能同时使用。
-`--user alice` 可指定用户名，`--port 2222` 可指定端口（默认 22）。
-含空格的路径需加引号，例如 `--workdir 'C:/My Project'`。
-IPv6 可使用 `alice@[::1]`；端口必须单独用 `--port`，不支持 `host:port`。
-参数支持引号和反斜杠转义，不执行 shell 或变量展开；Windows 路径建议使用正斜杠。
-`/remote connect --help` 显示帮助。密码只能通过运行时 RPC 传递，不能放入命令文本。
-发布后可将 `package` 路径替换为 `@hzrd149/opencode-remote-code`，保留
-`"options": { "runtime": true }`。
+发布后可将同一全局配置中的本地 `package` 路径替换为 `@hzrd149/opencode-remote-code`，
+保留 `"options": { "runtime": true }`。
 
 ## 重要行为
 
-- 终端也可运行 `node /absolute/path/to/opencode-remote-code/dist/cli-main.js server.example`。
-  安装后的命令名为 `remote-opencode`，使用相同的连接参数，并支持 `--session ID`。
-  CLI 捕获调用终端的 `SSH_AUTH_SOCK`（可用 `--agent-socket` 覆盖），创建稳定的本地
-  会话目录，通过 RPC 连接后打开界面；无需模型调用。详细参数见[使用指南](docs/usage.md#connection-arguments)。
-- 连接中断、失败或服务重启后，远程会话的文件与 shell 工具会阻止执行，直到重新连接
-  或显式断开；不会静默切回本地。远程会话禁用子 agent 委派。
+### 从终端连接
+
+使用上述全局运行时配置后，也可以在打开 OpenCode 界面之前连接：
+
+```sh
+node /absolute/path/to/opencode-remote-code/dist/cli-main.js alice@server.example --workdir /srv/project
+```
+
+安装后的命令名为 `remote-opencode`。它捕获终端的 `SSH_AUTH_SOCK`（Windows 上未设置时
+使用 OpenSSH agent 管道），创建稳定的本地会话目录，通过类型化 RPC 连接并附加到该会话。
+它接受 `/remote connect` 的参数（`--platform`/`--shell` 除外），另支持 `--session ID`。
+
+### 预期行为
+
 - **运行时模式按会话切换。** 若需固定目标，可省略 `runtime` 并在插件选项中配置
-  `ssh`/`host`。该模式的 `activateIn` 匹配本地会话目录；省略时固定目标在所有目录生效。
-- `workdir` 是**远程**路径，默认是 SSH 用户的主目录；相对路径和 `~` 均
-  相对于该目录解析。Windows 绝对路径必须带盘符，例如 `C:/Users/me/project`。
-- 认证优先级为 `key`、`password`、本地 SSH agent（`agentSocket` 或服务的
-  `SSH_AUTH_SOCK`），不启用 agent 转发。`ssh` 字符串仅被解析，不会直接执行，
-  也不支持完整的 OpenSSH 命令行行为。
-- 文件按需镜像到本地。不支持远程 LSP；SFTP 搜索可能比服务器上的 ripgrep 慢。
-- 运行时会话的镜像相互隔离，固定目标会话共享镜像；避免同时编辑同一远端文件。
+  `ssh`/`host`。该模式下 `activateIn` 将激活范围限制为匹配的本地会话目录；省略时
+  固定目标在所有目录生效。见[配置参考](docs/configuration.md)。
+- **失败即关闭。** 连接失败、重启后恢复、被 fork 或移动的远程会话会阻止 shell 和
+  文件工具，直到执行 `/remote reconnect` 或 `/remote disconnect`；不会静默切回本地工具。
+- **安全的 SSH 默认值。** 验证主机密钥（`StrictHostKeyChecking=yes`），读取
+  `~/.ssh/config`，支持 ProxyJump/ProxyCommand，拒绝 agent 转发。认证依次使用 `key`
+  （可选 `passphrase`）、`password` 或本地 SSH agent。密码和私钥口令只能放在插件选项或
+  [运行时 RPC](docs/usage.md#runtime-rpc) 中，不能放入聊天或命令文本。
+- **直接且原子化。** 所有工具共用一条多路复用的 SSH 连接。文件工具通过 SFTP 直接读写，
+  不保留本地副本；写入先写临时文件再重命名到位。patch 的删除块会删除文件。
+- **权限。** 每个工具都像对应的原生工具一样请求 OpenCode 权限，远程工作区之外的路径
+  还会请求 `external_directory`。
+- **Agent 工具。** `remote_subagent` 在远程主机上运行调试子 agent（默认只读）；
+  `remote_connect` 和 `remote_disconnect` 让模型切换当前会话（各有独立的权限动作），
+  `remote_status` 报告当前状态。已连接会话的原生子 agent 共用其连接。
+- `workdir` 是**远程**路径，默认是 SSH 用户的主目录；相对路径和 `~` 均相对于该目录
+  解析。Windows 绝对路径必须带盘符。
+- 不支持远程 LSP；SFTP 搜索可能比服务器上的 ripgrep 慢。远程命令没有终端：
+  请使用有界命令，例如 `journalctl --no-pager -n 200`。
 
 ## 文档
 
 ### 远程指令
 
-保留 OpenCode 模型提示词、自定义 agent、skills、Code Mode、MCP 和会话指令。
-仅替换 `core/environment` 和 `core/instructions`：后者整体替换为启动时读取的
-远程根目录 `AGENTS.md`，包括替换本地全局及配置的指令文件。通用规则可放入自定义
-agent 指令。不会自动发现远程子目录指令。generate/compaction 请求含有这些来源时
-也会更新，title 请求不受影响。历史记录不变，可能仍包含旧的本地指令更新；远程
-上下文会明确区分。不再内置模型提示词模板。
+保留 OpenCode 模型提示词、自定义 agent、skills、Code Mode、MCP 指引和会话指令。
+插件将 `core/environment` 替换为远程操作系统/shell/工作区信息，将 `core/instructions`
+替换为启动时读取的远程根目录 `AGENTS.md`，并标注为不受信任的远程内容
+（`remoteAgentsMd: false` 可禁用）。这会替换整个已发现文件来源，包括本地全局及配置的
+指令文件；通用规则可放入自定义 agent 指令。不会自动发现远程子目录指令。
+generate/compaction 请求含有这些来源时也会同样修改，title 请求不受影响。
+历史记录不变，可能仍包含旧的本地指令更新；远程上下文会明确区分。不内置模型提示词模板。
 
 以下参考文档使用英文维护：
 
 - [配置参考](docs/configuration.md)：选项、SSH 语法、路径和搜索限制。
-- [使用与故障排查](docs/usage.md)：启动器、安装、工具行为及限制。
+- [使用与故障排查](docs/usage.md)：`/remote` 命令、agent 工具、运行时 RPC、启动器、
+  工具行为及限制。
 - [测试指南](test/README.md)：测试命令、覆盖范围和平台要求。
+- [更新日志](CHANGELOG.md)：Fork 以来的变更及 npm 发布说明。
 
 ## 开发
 
@@ -135,6 +151,28 @@ MOCK_SSH_BASH=/bin/bash pnpm test --dialect=posix
 
 测试通过 Node + `tsx` 运行；Windows 集成测试需要 Windows 和 PowerShell。
 平台要求与运行选项见[测试指南](test/README.md)。
+
+运行 `pnpm dev` 会构建插件，并打开启用本地构建和运行时连接的交互式 OpenCode 会话。
+OpenCode 需在 `PATH` 中（或设置 `OPENCODE_BIN`）。启动器使用私有服务器（`--standalone`）
+和被忽略的本地会话目录 `tmp_test_artifacts/dev`；常用的模型提供方和凭据仍可使用。
+在会话中连接远端：
+
+```text
+/remote connect alice@server.example --workdir /srv/project
+```
+
+使用终端的 SSH agent，或在连接参数中加入 `--key ~/.ssh/id_ed25519`。用 `/remote status`
+确认连接。开发启动器的参数与 `remote-opencode` CLI 相同，会在打开 TUI 之前连接：
+
+```sh
+pnpm dev alice@server.example --workdir /srv/project --port 2222 --key ~/.ssh/id_ed25519
+pnpm dev --help
+```
+
+支持全部 CLI 参数，包括 `--user` 和 `--session`。针对特定目标的开发会话位于
+`tmp_test_artifacts/dev` 下，使用的私有服务器在 TUI 退出时停止。`--session` 请使用
+开发会话 ID。修改源码后，退出并重新运行 `pnpm dev` 以加载新构建。
+`pnpm dev:watch` 仅以监视模式运行 TypeScript 编译器。
 
 ## 来源与许可
 

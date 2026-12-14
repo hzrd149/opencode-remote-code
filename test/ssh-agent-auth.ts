@@ -5,9 +5,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import ssh2 from "ssh2"
-import { loadConfig } from "../dist/config.js"
+import { loadConfig as loadUserConfig } from "../dist/config.js"
 import { resolveSSHAuth } from "../dist/ssh-auth.js"
 import { createSSHPool } from "../dist/ssh-pool.js"
+/** Never read the developer's ~/.ssh/config; an explicit sshConfig still wins. */
+const loadConfig = (options?: Record<string, unknown>) => loadUserConfig(options && { sshConfig: false, ...options })
 
 const { Server, utils } = ssh2
 

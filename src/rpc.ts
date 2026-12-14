@@ -3,7 +3,13 @@ import { Rpc } from "@opencode/schema/rpc"
 const session = { type: "string", minLength: 1 } as const
 const sessionInput = { type: "object", properties: { sessionID: session }, required: ["sessionID"], additionalProperties: false } as const
 
-/** Target values are ephemeral. agentSocket is a path on the OpenCode server. */
+/**
+ * Target values are ephemeral; plugin options supply defaults for unset fields.
+ * Paths (`key`, `agentSocket`, `sshConfig`, `knownHostsFile`) are local to the
+ * OpenCode server. `password` and `passphrase` are never persisted or logged.
+ * `ProxyCommand` is deliberately absent: it runs a local shell command, so it is
+ * only accepted from plugin options, an `ssh` string or `~/.ssh/config`.
+ */
 export interface RuntimeTarget {
   ssh?: string
   host?: string
@@ -11,7 +17,16 @@ export interface RuntimeTarget {
   user?: string
   key?: string
   password?: string
+  /** Passphrase for an encrypted private key. */
+  passphrase?: string
   agentSocket?: string
+  /** Jump hosts: `[user@]host[:port]`, comma-separated, or "none". */
+  proxyJump?: string
+  /** OpenSSH client config to read; `false` (or "none") disables `~/.ssh/config`. */
+  sshConfig?: string | false
+  strictHostKeyChecking?: "yes" | "accept-new" | "no"
+  /** Replaces the user known_hosts files. */
+  knownHostsFile?: string | string[]
   workdir?: string
   platform?: "auto" | "posix" | "windows"
   shell?: string
@@ -33,8 +48,12 @@ export const RuntimeTargetSchema = {
   type: "object",
   properties: {
     ssh: { type: "string" }, host: { type: "string" }, port: { type: "integer", minimum: 1, maximum: 65535 },
-    user: { type: "string" }, key: { type: "string" }, password: { type: "string" },
+    user: { type: "string" }, key: { type: "string" }, password: { type: "string" }, passphrase: { type: "string" },
     agentSocket: { type: "string", minLength: 1 }, workdir: { type: "string" },
+    proxyJump: { type: "string", minLength: 1 },
+    sshConfig: { anyOf: [{ type: "string", minLength: 1 }, { const: false }] },
+    strictHostKeyChecking: { enum: ["yes", "accept-new", "no"] },
+    knownHostsFile: { anyOf: [{ type: "string", minLength: 1 }, { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 }] },
     platform: { enum: ["auto", "posix", "windows"] }, shell: { type: "string" },
   },
   additionalProperties: false,

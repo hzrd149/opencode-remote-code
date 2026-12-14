@@ -59,6 +59,8 @@ set `MOCK_SSH_BASH` to override it. Windows remote path and encoding unit tests
 run on every host; real Windows long-path round trips require a Windows host.
 
 Suites can also run individually, for example `pnpm exec tsx test/dialect.ts`.
+Suites that build configurations pass `sshConfig: false` (or `-F none`), so a
+developer's `~/.ssh/config` cannot change their targets.
 
 The TypeScript harness runs through the development-only
 `tsx` runner on Node 20 and newer; native Node TypeScript support is not required.
@@ -77,11 +79,19 @@ the TypeScript runner are shipped as runtime dependencies.
 | --- | --- |
 | `cli` | Argument parsing, session directories, caller agent, reattach/cleanup, spawning the TUI |
 | `runtime-router` | Session routing phases, stale calls after reconnecting |
-| `ssh-agent-auth` | Agent configuration; real `ssh-agent` integration when OpenSSH tools exist |
+| `runtime-session` | Fail-closed forks/children/moved sessions, validation before markers, redaction, `/remote` argument parsing and target merging |
+| `runtime-subagent` | `remote_subagent`/`remote_connect`/`remote_disconnect`/`remote_status`, read-only children, subagent inheritance, `/remote reconnect`, RPC target fields |
+| `ssh-agent-auth` | Agent configuration; real `ssh-agent` integration (including `IdentitiesOnly`) when OpenSSH tools exist |
+| `known-hosts` | `known_hosts` parsing, `StrictHostKeyChecking` policies, `-o` mapping, host-key checks against the mock |
+| `ssh-config` | `~/.ssh/config` resolution, tokens, ProxyJump/ProxyCommand options, passphrase and auth precedence |
+| `ssh-proxy` | ProxyJump chains through mock servers, per-hop host keys, ProxyCommand sockets |
+| `detect` | Platform, login-shell and PowerShell probes, workdir resolution |
 | `harness` | How the runner folds suite output (PASS/FAIL/SKIP) into its summary |
 | `system-prompt` | V2 source metadata, custom agents, skills/Code Mode preservation, remote POSIX/Windows context, idempotence and conflicting hooks |
 | `remote-path` | POSIX/Windows paths, containment |
 | `tool-files` | Direct SFTP file tools: RMW locks, atomic writes, streaming `read`, `~`/Windows path resolution |
+| `tool-permissions` | Permission actions, resources and `external_directory` for all seven tools |
+| `tool-parity` | Native `edit` matcher, strict patch parsing, result shapes, line endings and encodings |
 | `dialect` | Command encoding, stdin form for oversized scripts, output decoding |
 | `glob-matcher`, `remote-walk` | Patterns, traversal/search budgets, SFTP errors |
 | `config-activate`, `plugin-entry` | Activation scope, defaults, entry resolution |
@@ -95,11 +105,13 @@ the TypeScript runner are shipped as runtime dependencies.
 
 ## Mock filesystem and limitations
 
-- `test/tmp/remote/` is the remote project; `local/` and `mirror/` hold client data.
+- `test/tmp/remote/` is the remote project; `local/` holds client data (`mirror/`
+  is still created but unused since the plugin no longer mirrors files).
   The runner deletes and recreates these fixtures. `test/.hostkey` caches the mock
   host key. Both locations are gitignored.
 - Windows SFTP maps `/C:/Users/test/proj` into `test/tmp/remote/`; other drive
-  paths go into `test/tmp/drive/`. Exec staging uses `test/tmp/exec-stage/`.
+  paths go into `test/tmp/drive/`. The mock writes the PowerShell scripts it
+  executes to `test/tmp/exec-stage/` (the plugin itself stages nothing remotely).
 - Windows exec runs real PowerShell. `virtualExecPaths: true` rewrites virtual
   project paths in the mock's execution copy to local fixture paths.
 - Exec is not sandboxed: absolute shell paths access the host filesystem.

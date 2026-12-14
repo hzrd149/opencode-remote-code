@@ -23,8 +23,10 @@ import {
 } from "../dist/known-hosts.js"
 import { parseSshOptions, resolveConnectSettings } from "../dist/ssh-options.js"
 import { createSSHPool } from "../dist/ssh-pool.js"
-import { loadConfig } from "../dist/config.js"
+import { loadConfig as loadUserConfig } from "../dist/config.js"
 import { mockHostPublicKey, startMockServer } from "./mock-ssh-server.ts"
+/** Never read the developer's ~/.ssh/config; an explicit sshConfig still wins. */
+const loadConfig = (options?: Record<string, unknown>) => loadUserConfig(options && { sshConfig: false, ...options })
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 fs.mkdirSync(path.join(HERE, "tmp"), { recursive: true })

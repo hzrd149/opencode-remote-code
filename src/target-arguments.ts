@@ -23,21 +23,28 @@ export interface CommandArguments {
   shell?: string
 }
 
-/** Tokenize only: no environment expansion, command substitution or shell execution. */
+/**
+ * Tokenize only: no environment expansion, command substitution or shell execution.
+ *
+ * Quoting: single quotes keep everything literal; double quotes keep everything
+ * literal except `\"`. Outside quotes a backslash escapes only a following
+ * whitespace or quote character (`\ `, `\'`, `\"`); every other backslash is
+ * literal, so unquoted Windows paths such as `C:\Users\me\.ssh\id_ed25519` and
+ * `\\.\pipe\openssh-ssh-agent` survive unchanged. Quote a path that ends in a
+ * backslash followed by more arguments (`'C:\'`).
+ */
 export function splitArguments(text: string): string[] {
   const args: string[] = []
   let word = "", quote = "", started = false
   for (let i = 0; i < text.length; i++) {
     const char = text[i]
     if (char === "\0") throw new Error("Arguments cannot contain NUL")
-    if (char === "\\" && quote !== "'") {
-      const next = text[i + 1]
-      if (next === undefined) throw new Error("Trailing escape in arguments")
-      // Inside double quotes preserve backslashes except before shell-escaped characters.
-      if (!quote || ['"', "\\", "$", "`", "\n"].includes(next)) {
-        i++
-        if (next !== "\n") word += next
-      } else word += char
+    const next = text[i + 1]
+    if (char === "\\" && next !== undefined && quote !== "'" &&
+        (quote === '"' ? next === '"' : next === "'" || next === '"' || /\s/.test(next))) {
+      i++
+      // An escaped newline continues the line.
+      if (next !== "\n") word += next
       started = true
     } else if (quote) {
       if (char === quote) quote = ""

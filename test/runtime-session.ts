@@ -35,7 +35,8 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
     })
   }
   const ctx = {
-    options,
+    // A developer's ~/.ssh/config must not change test targets.
+    options: { sshConfig: false, ...options },
     location: { directory },
     storage: {
       get: async (key: string) => storage.get(key),
@@ -191,6 +192,10 @@ console.log("PASS runtime lineage: restored, forked, child and moved sessions fa
     assert.match(fake.synthetic.at(-1)!.text, /Usage: \/remote connect/)
     await assert.rejects(fake.command("ses_v", "disconnect now"), /takes no arguments/)
     await assert.rejects(fake.command("ses_v", "status extra"), /takes no arguments/)
+    for (const field of ["password", "passphrase"]) {
+      await assert.rejects(fake.command("ses_v", `connect {"host":"h","${field}":"s3cret"}`), /through the runtime RPC/)
+    }
+    assert.equal(fake.storage.has("runtime/session/ses_v"), false)
   } finally { await cleanup?.() }
 }
 {

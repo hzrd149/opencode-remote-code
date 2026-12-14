@@ -26,7 +26,8 @@ export const HELP = `Usage: remote-opencode [user@]host [options]
 
 Requires OpenCode V2 on PATH (or OPENCODE_BIN) and the plugin registered with
 options.runtime=true.
-Use a real hostname/IP: SSH config aliases, ProxyJump and ProxyCommand are not read.
+~/.ssh/config Host entries apply (HostName, ProxyJump, IdentityFile, ...), but the
+user and port always come from these arguments and their defaults.
 The engine and credentials stay local. No remote OpenCode server is required.
 `
 

@@ -62,7 +62,8 @@ function fakeContext(options: Record<string, unknown> = { runtime: true, agentSo
     })
   }
   const ctx = {
-    options,
+    // A developer's ~/.ssh/config must not change test targets.
+    options: { sshConfig: false, ...options },
     location: { directory },
     storage: {
       get: async (key: string) => storage.get(key),
@@ -424,6 +425,31 @@ console.log("PASS remote_connect/status/disconnect tools, password refusal, tran
     await fake.exec("remote_subagent", { host: "prod-1", description: "d", prompt: "p" }, "ses_local")
     assert.ok(checked)
   } finally { await cleanup?.() }
+}
+{
+  // RPC target fields beyond host/auth reach loadConfig (here via the JSON /remote connect form, same schema).
+  const fake = fakeContext()
+  fake.sessions.set("ses_t", session("ses_t"))
+  let seen: Record<string, unknown> | undefined
+  const deps = { openBackend: async (_ctx: unknown, config: { host: string; port: number; user: string }) => {
+    seen = config as unknown as Record<string, unknown>
+    return fakeBackend(fake.log, config)
+  } }
+  const cleanup = await setupRuntime(fake.ctx as never, deps as never)
+  try {
+    await fake.command("ses_t", "connect " + JSON.stringify({ host: "target", user: "u", proxyJump: "hop@j1:2022", sshConfig: "none",
+      strictHostKeyChecking: "accept-new", knownHostsFile: "/tmp/rc-known-hosts" }))
+    const hops = seen!.proxyJump as { host: string; port: number; user: string }[]
+    assert.deepEqual([hops[0].user, hops[0].host, hops[0].port], ["hop", "j1", 2022])
+    const extra = (seen!.extraOptions as string[]).join(" ")
+    assert.match(extra, /StrictHostKeyChecking=accept-new/)
+    assert.match(extra, /UserKnownHostsFile="\/tmp\/rc-known-hosts"/)
+  } finally { await cleanup?.() }
+  const { RuntimeTargetSchema } = await import("../dist/rpc.js")
+  for (const key of ["passphrase", "proxyJump", "sshConfig", "strictHostKeyChecking", "knownHostsFile"]) {
+    assert.ok(key in RuntimeTargetSchema.properties, key)
+  }
+  assert.equal("proxyCommand" in RuntimeTargetSchema.properties, false, "ProxyCommand runs a local command: options only")
 }
 console.log("PASS subagent inheritance: children share the connected parent's backend, busy children block disconnect, release on disconnect, read-only propagates")
 

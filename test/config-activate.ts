@@ -17,10 +17,13 @@ import {
   DEFAULT_POOL,
   describeRemoteConfig,
   isWithinActivateIn,
-  loadConfig,
+  loadConfig as loadUserConfig,
   resolveActivateIn,
 } from "../dist/config.js"
 import { DEFAULT_IGNORE, DEFAULT_TOOL_LIMITS, resolveIgnore } from "../dist/limits.js"
+
+/** Never read the developer's ~/.ssh/config; an explicit sshConfig still wins. */
+const loadConfig = (options?: Record<string, unknown>) => loadUserConfig(options && { sshConfig: false, ...options })
 
 let pass = 0
 let fail = 0
@@ -273,7 +276,7 @@ await check("ignore list covers volume-root noise", () => {
   for (const name of ["$RECYCLE.BIN", "System Volume Information", "Windows.old", ".pnpm-store", ".Trash"]) {
     assert.ok(DEFAULT_IGNORE.includes(name), `${name} missing from DEFAULT_IGNORE`)
   }
-  // Still extends, never replaces.
+  // Plain entries extend the defaults ("!name" / "!*" remove them).
   const extended = resolveIgnore(["custom-noise"])
   assert.ok(extended.includes("custom-noise"))
   assert.ok(extended.includes("node_modules"))
