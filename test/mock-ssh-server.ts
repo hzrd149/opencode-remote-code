@@ -53,6 +53,8 @@ export interface MockServerOptions {
   stagingDir?: string
   driveDir?: string
   virtualExecPaths?: boolean
+  /** POSIX exec: pipe the channel into the child's stdin (default: stdin ignored). */
+  pipeStdin?: boolean
   verbose?: boolean
 }
 
@@ -114,6 +116,26 @@ function loadHostKey() {
   fs.mkdirSync(HERE, { recursive: true })
   fs.writeFileSync(HOSTKEY_PATH, privateKey, { mode: 0o600 })
   return Buffer.from(privateKey)
+}
+
+/** The mock host public key, as an SSH wire-format blob. */
+export function mockHostPublicKey(): Buffer {
+  const parsed = utils.parseKey(loadHostKey())
+  const key = Array.isArray(parsed) ? parsed[0] : parsed
+  if (!key || key instanceof Error) throw key ?? new Error("cannot parse the mock host key")
+  return key.getPublicSSH()
+}
+
+/** Where a running mock server on `port` writes its known_hosts file. */
+export function mockKnownHostsFile(port: number): string {
+  return path.join(HERE, "tmp", `known_hosts-${port}`)
+}
+
+/** A known_hosts line for the mock host key at host:port. */
+export function mockKnownHostsLine(host: string, port: number): string {
+  const blob = mockHostPublicKey()
+  const type = blob.subarray(4, 4 + blob.readUInt32BE(0)).toString("latin1")
+  return `${port === 22 ? host : `[${host}]:${port}`} ${type} ${blob.toString("base64")}`
 }
 
 /* -------------------------------------------------------------------------- */
@@ -850,6 +872,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
     stagingDir = DEFAULT_STAGING_DIR,
     driveDir,
     virtualExecPaths = false,
+    pipeStdin = false,
     verbose = Boolean(process.env.MOCK_SSH_VERBOSE),
   } = options
 
@@ -882,6 +905,8 @@ export async function startMockServer(options: MockServerOptions = {}) {
     authFailures: 0,
     execs: 0,
     sftpSessions: 0,
+    /** Names of `signal` channel requests received ("TERM", "KILL", …). */
+    signals: [] as string[],
     get pathViolations() { return pathMap.blocked.length },
     get blockedPaths() { return pathMap.blocked.slice() },
   }
@@ -929,6 +954,25 @@ export async function startMockServer(options: MockServerOptions = {}) {
             session.on("pty", (acceptPty) => acceptPty())
             session.on("window-change", (acceptWindow) => acceptWindow && acceptWindow())
 
+            // Real sshd delivers `signal` channel requests to the command.
+            let execChild: ChildProcess | undefined
+            // ssh2's server rejects every channel request once the client has
+            // sent EOF (it marks the session "ending"); OpenSSH still accepts
+            // `signal` then. The pool closes stdin right after exec, so undo
+            // that flag to behave like sshd.
+            session.on("eof", () => {
+              ;(session as unknown as { _ending: boolean })._ending = false
+            })
+            session.on("signal", (acceptSignal, _rejectSignal, info) => {
+              stats.signals.push(info.name)
+              try {
+                execChild?.kill(`SIG${info.name}` as NodeJS.Signals)
+              } catch {
+                /* ignore */
+              }
+              acceptSignal?.()
+            })
+
             session.on("exec", (acceptExec, _reject, info) => {
               const stream = acceptExec()
               if (dialect === "windows") {
@@ -944,7 +988,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
                   virtualExecPaths,
                 })
               } else {
-                runExec(stream, info && info.command, { bashPath, rootDir, children, log, stats })
+                execChild = runExec(stream, info && info.command, { bashPath, rootDir, children, log, stats, pipeStdin })
               }
             })
 
@@ -983,6 +1027,13 @@ export async function startMockServer(options: MockServerOptions = {}) {
   const port = address.port
   log(`listening on ${host}:${port} root=${rootDir}`)
 
+  // A known_hosts file vouching for this server, so clients can verify the
+  // host key instead of opting out of verification.
+  const knownHostsLine = mockKnownHostsLine(host, port)
+  const knownHostsFile = mockKnownHostsFile(port)
+  await fsp.mkdir(path.dirname(knownHostsFile), { recursive: true })
+  await fsp.writeFile(knownHostsFile, knownHostsLine + "\n", { mode: 0o600 })
+
   let closed = false
   async function close() {
     if (closed) return
@@ -1007,6 +1058,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
       await fsp.rm(file, { force: true }).catch(() => {})
     }
     staged.clear()
+    await fsp.rm(knownHostsFile, { force: true }).catch(() => {})
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 
@@ -1025,6 +1077,20 @@ export async function startMockServer(options: MockServerOptions = {}) {
     projectSftp: pathMap.projectSftp,
     pathMap,
     stats,
+    /** `[host]:port ssh-ed25519 AAAA…` for the mock's host key. */
+    knownHostsLine,
+    /** File containing `knownHostsLine`; pass as `-o UserKnownHostsFile=…`. */
+    knownHostsFile,
+    /** Drop every client connection (no exit status) but keep listening. */
+    dropConnections() {
+      for (const client of clients) {
+        try {
+          client.end()
+        } catch {
+          /* ignore */
+        }
+      }
+    },
     close,
   }
 }
@@ -1033,7 +1099,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
 /* exec                                                                       */
 /* -------------------------------------------------------------------------- */
 
-function runExec(stream, command, { bashPath, rootDir, children, log, stats }) {
+function runExec(stream, command, { bashPath, rootDir, children, log, stats, pipeStdin = false }): ChildProcess | undefined {
   stats.execs++
   log(`exec: ${command}`)
 
@@ -1043,7 +1109,7 @@ function runExec(stream, command, { bashPath, rootDir, children, log, stats }) {
       cwd: rootDir,
       env: { ...process.env, TERM: "dumb" },
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [pipeStdin ? "pipe" : "ignore", "pipe", "pipe"],
     })
   } catch (err) {
     stream.stderr.write(`mock-ssh-server: failed to spawn bash: ${err.message}\n`)
@@ -1053,6 +1119,10 @@ function runExec(stream, command, { bashPath, rootDir, children, log, stats }) {
   }
 
   children.add(child)
+  if (pipeStdin && child.stdin) {
+    child.stdin.on("error", () => {})
+    stream.pipe(child.stdin)
+  }
 
   child.stdout.on("data", (chunk) => {
     try {
@@ -1080,9 +1150,10 @@ function runExec(stream, command, { bashPath, rootDir, children, log, stats }) {
   })
   child.on("close", (code, signal) => {
     children.delete(child)
-    const exitCode = typeof code === "number" ? code : signal ? 128 : 0
     try {
-      stream.exit(exitCode)
+      // Like sshd: a signal death is reported as exit-signal, not a status.
+      if (typeof code !== "number" && signal) stream.exit(signal.replace(/^SIG/, ""), false, "")
+      else stream.exit(typeof code === "number" ? code : 0)
       stream.end()
     } catch {
       /* channel closed */
@@ -1098,6 +1169,7 @@ function runExec(stream, command, { bashPath, rootDir, children, log, stats }) {
       }
     }
   })
+  return child
 }
 
 /* -------------------------------------------------------------------------- */

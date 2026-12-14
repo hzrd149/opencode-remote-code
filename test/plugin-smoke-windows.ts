@@ -42,6 +42,7 @@ import type { Check } from "./types.ts"
 import type { MockServer } from "./mock-ssh-server.ts"
 
 import {
+  mockKnownHostsFile,
   startMockServer,
   WINDOWS_PROJECT_PATH,
   WINDOWS_PROJECT_SFTP,
@@ -309,7 +310,7 @@ export async function runPluginSmokeWindows(opts: {
    * `platform` stays unset -> detection is exercised (§6.4).
    */
   const baseOptions = {
-    ssh: `ssh -p ${port} ${user}@127.0.0.1`,
+    ssh: `ssh -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
     workdir: WORKDIR,
     password,
     mirror: mirrorRoot,

@@ -16,6 +16,7 @@ import fsp from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Check } from "./types.ts"
+import { mockKnownHostsFile } from "./mock-ssh-server.ts"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(HERE, "..")
@@ -80,7 +81,8 @@ function makeMockContext({ port, user, password }) {
 
   const ctx = {
     options: {
-      ssh: `ssh -p ${port} ${user}@127.0.0.1`,
+      // Host-key verification stays on: the mock server writes a known_hosts file.
+      ssh: `ssh -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
       workdir: "/",
       password,
       // keep the mirror out of the user's home directory

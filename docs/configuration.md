@@ -89,13 +89,35 @@ SSH aliases. Authentication precedence is key, password, then SSH agent. Set
 `agentSocket` explicitly when the calling terminal's agent differs from the
 background service environment. The plugin never loads keys into the agent.
 
-The parser accepts `-o` keys `StrictHostKeyChecking`, `UserKnownHostsFile`,
-`ConnectTimeout`, `ServerAliveInterval`, `ServerAliveCountMax`, `HostKeyAlgorithms`,
-and `IdentitiesOnly`. **Acceptance does not imply OpenSSH-equivalent behavior:**
-the current connection pool applies host-key algorithms and the explicit
-`StrictHostKeyChecking=no` setting, but does not implement known-hosts verification
-or wire the other accepted settings into its connection configuration. Unknown
-`-o` keys produce a warning and are ignored.
+### Host-key verification
+
+Every connection verifies the server's host key against OpenSSH `known_hosts`
+files: `~/.ssh/known_hosts` and `~/.ssh/known_hosts2` (of the user running the
+OpenCode service), plus `/etc/ssh/ssh_known_hosts{,2}`. Plain, wildcard,
+negated, `[host]:port` and hashed (`|1|…`) entries are understood; `@revoked`
+keys are always refused; `@cert-authority` lines are ignored (host certificates
+are not supported). The default is OpenSSH's `StrictHostKeyChecking=yes`: an
+unknown host or a changed key is refused before any credential is sent. To
+trust a new server, verify its fingerprint and either connect once with OpenSSH
+(`ssh -p 2222 me@192.0.2.10`) or append `ssh-keyscan -p 2222 192.0.2.10` output
+to `~/.ssh/known_hosts`. Structured options and `/remote connect` targets use
+these defaults; per-target `-o` settings need the `ssh` string form.
+
+The `-o` options below are honoured (keywords are case-insensitive; the first
+occurrence wins). Invalid values are ignored with a warning, so a malformed
+`StrictHostKeyChecking` keeps strict checking. Unknown `-o` keys produce a
+warning and are ignored.
+
+| Option | Effect |
+| --- | --- |
+| `StrictHostKeyChecking=yes` (default; `ask` means `yes`) | Only keys already in `known_hosts` are accepted |
+| `StrictHostKeyChecking=accept-new` | Unknown hosts are trusted on first use and appended (mode 0600) to the first `UserKnownHostsFile`; changed keys are still refused, as are hosts known only with another key type |
+| `StrictHostKeyChecking=no` (or `off`) | Any non-revoked key is accepted with a warning; nothing is written. Exposes passwords and commands to man-in-the-middle attacks |
+| `UserKnownHostsFile=<files>` | Space-separated list replacing the user files; `~` is expanded, `none` disables them |
+| `ConnectTimeout=<s>` | Bounds the TCP connect, handshake and authentication (default 20 s) |
+| `ServerAliveInterval=<s>`, `ServerAliveCountMax=<n>` | SSH keepalives that detect dead connections (defaults 10 s and 3; `0` interval disables them) |
+| `HostKeyAlgorithms=<list>` / `+<alg>` | Replace or extend the accepted host-key algorithms |
+| `IdentitiesOnly` | Accepted but not enforced yet (warning); all agent keys may be offered |
 
 Jump hosts/proxy commands (`-J`, `ProxyJump`, `ProxyCommand`), forwarding
 (`-L`, `-R`, `-D`), and PTY requests (`-t`, `RequestTTY`) are rejected. For a

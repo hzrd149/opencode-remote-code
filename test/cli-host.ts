@@ -28,6 +28,10 @@ try {
   if (authorizedKey instanceof Error) throw authorizedKey
   remote = await startMockServer({ rootDir: path.join(tmp, "remote"), bashPath: "/bin/bash", authorizedKey })
   await fs.writeFile(path.join(tmp, "remote/sentinel"), "REMOTE ONLY")
+  // Runtime targets verify host keys against ~/.ssh/known_hosts: give the host
+  // a private home that trusts the mock server.
+  await fs.mkdir(path.join(tmp, "home/.ssh"), { recursive: true })
+  await fs.writeFile(path.join(tmp, "home/.ssh/known_hosts"), remote.knownHostsLine + "\n")
   await fs.mkdir(path.join(tmp, "config/opencode"), { recursive: true })
   await fs.writeFile(path.join(tmp, "config/opencode/opencode.json"), JSON.stringify({ plugins: [
     { package: root, options: { runtime: true, mirror: path.join(tmp, "mirror"), pool: { command: 1, file: 1 } } },
@@ -36,6 +40,7 @@ try {
   child = spawn(process.env.OPENCODE_BIN ?? "opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
     cwd: tmp,
     env: { ...process.env, OPENCODE_DB: ":memory:", SSH_AUTH_SOCK: path.join(tmp, "wrong-service-agent"),
+      HOME: path.join(tmp, "home"), USERPROFILE: path.join(tmp, "home"),
       XDG_CONFIG_HOME: path.join(tmp, "config"), XDG_DATA_HOME: path.join(tmp, "data"), XDG_STATE_HOME: path.join(tmp, "state"),
       RUNTIME_TEST_REPORT: report,
       OPENCODE_CONFIG_CONTENT: "{}",
