@@ -102,8 +102,31 @@ export async function locate(
   p: string,
   kind: "file" | "directory" | "auto"
 ): Promise<RemoteTarget> {
+  return classify(ctx, p, await canonicalize(ctx, p), kind)
+}
+
+/**
+ * Resolve a directory *entry* for operations that act on the entry itself
+ * rather than on what it points at (delete, rename source and destination):
+ * the parent directory is canonicalized and the final name kept as is, so a
+ * symlink at `/tmp/x/link` pointing into the workspace is still judged as
+ * `/tmp/x/link` (outside), and one inside pointing out as inside.
+ */
+export async function locateEntry(ctx: AuthorizeContext, p: string): Promise<RemoteTarget> {
+  const lexical = ctx.ops.normalize(p)
+  const parent = ctx.ops.dirname(lexical)
+  if (ctx.ops.equals(parent, lexical)) return locate(ctx, p, "file")
+  const canonical = ctx.ops.normalize(ctx.ops.join(await canonicalize(ctx, parent), ctx.ops.basename(lexical)))
+  return classify(ctx, p, canonical, "file")
+}
+
+async function classify(
+  ctx: AuthorizeContext,
+  p: string,
+  canonical: string,
+  kind: "file" | "directory" | "auto"
+): Promise<RemoteTarget> {
   const root = await canonicalRoot(ctx)
-  const canonical = await canonicalize(ctx, p)
   if (ctx.ops.contains(root, canonical)) {
     return { path: p, canonical, inside: true, resource: relativeTo(ctx, root, canonical) }
   }

@@ -38,7 +38,7 @@
 import { decodeWithBom, InvalidUtf8Error, splitBom } from "../bom.js"
 import { trimDiff, type FileDiffInfo } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
-import { assertAction, authorizeExternal, locate, type RemoteTarget } from "./authorize.js"
+import { assertAction, authorizeExternal, locate, locateEntry, type RemoteTarget } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 import { editDiff } from "./edit.js"
 import { MAX_EDIT_FILE_BYTES, readExistingText, writeText, type ExistingText } from "./file-io.js"
@@ -619,14 +619,30 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
       // Every source and every `*** Move to:` destination, inside the
       // workspace or not: one `external_directory` prompt covers all outside
       // directories before anything is read.
+      // Deletes and renames act on the directory entry (a symlink itself),
+      // so those paths are also judged by their canonical parent + name; their
+      // content is still read through the link, so the link target counts too.
       const involved: string[] = []
+      const entries = new Set<string>()
       for (const op of ops) {
         involved.push(op.path)
-        if (op.kind === "update" && op.moveTo) involved.push(op.moveTo)
+        if (op.kind === "delete") entries.add(op.path)
+        if (op.kind === "update" && op.moveTo) {
+          involved.push(op.moveTo)
+          entries.add(op.path)
+          entries.add(op.moveTo)
+        }
       }
       const paths = [...new Set(involved)]
-      const located = await Promise.all(paths.map((p) => locate(ctx, p, "file")))
-      const targets = new Map<string, RemoteTarget>(paths.map((p, i) => [p, located[i] as RemoteTarget]))
+      const targets = new Map<string, RemoteTarget>()
+      const located: RemoteTarget[] = []
+      for (const [p, content, entry] of await Promise.all(
+        paths.map(async (p) => [p, await locate(ctx, p, "file"), entries.has(p) ? await locateEntry(ctx, p) : undefined] as const)
+      )) {
+        located.push(content)
+        if (entry && !ctx.ops.equals(entry.canonical, content.canonical)) located.push(entry)
+        targets.set(p, entry ?? content)
+      }
       await authorizeExternal(ctx, identity, located)
       const resourceOf = (p: string) => (targets.get(p) as RemoteTarget).resource
 
