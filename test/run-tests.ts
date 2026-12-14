@@ -40,6 +40,7 @@ import { runPluginSmoke } from "./plugin-smoke.ts"
 import { runPluginSmokeWindows } from "./plugin-smoke-windows.ts"
 import type { MockServer } from "./mock-ssh-server.ts"
 import type { Check } from "./types.ts"
+import { classifySuite, type SuiteCheck } from "./suite-report.ts"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli")
@@ -126,6 +127,7 @@ const UNIT_SUITES = [
   { script: "config-activate.ts", label: "config / activateIn suite", slow: false },
   { script: "path-mapper.ts", label: "path-mapper suite", slow: false },
   { script: "plugin-entry.ts", label: "plugin entry suite", slow: false },
+  { script: "harness.ts", label: "test harness suite", slow: false },
   { script: "ssh-pool-lifecycle.ts", label: "ssh-pool lifecycle suite", slow: true },
 ]
 
@@ -203,8 +205,6 @@ function tally(checks: Check[]) {
   }
 }
 
-/** `total: PASS=3 FAIL=0 ...` or `PASS=3 FAIL=0` (both forms are in use). */
-const TOTAL_LINE = /^(?:total:\s*)?PASS=\d+/
 
 /**
  * Run one standalone suite and fold it into a single check.
@@ -214,7 +214,7 @@ const TOTAL_LINE = /^(?:total:\s*)?PASS=\d+/
  */
 function runSuite({ script, label }: { script: string; label: string }) {
   const file = path.join(HERE, script)
-  return new Promise<{ name: string; status: "pass" | "fail"; detail: string }>((resolve) => {
+  return new Promise<SuiteCheck[]>((resolve) => {
     const child = spawn(process.execPath, [TSX_CLI, file], {
       cwd: path.resolve(HERE, ".."),
       stdio: ["ignore", "pipe", "pipe"],
@@ -224,28 +224,12 @@ function runSuite({ script, label }: { script: string; label: string }) {
     child.stdout.on("data", (d) => (out += d.toString()))
     child.stderr.on("data", (d) => (err += d.toString()))
     child.on("error", (e) =>
-      resolve({ name: label, status: "fail", detail: `spawn failed: ${e.message}` })
+      resolve([{ name: label, status: "fail", detail: `spawn failed: ${e.message}` }])
     )
     child.on("close", (code) => {
       const text = `${out}\n${err}`
       if (verbose) console.log(text.trimEnd())
-      const lines = text.split(/\r?\n/)
-      const totalLine = lines
-        .slice()
-        .reverse()
-        .find((line) => TOTAL_LINE.test(line.trimStart()))
-      if (code === 0) {
-        resolve({ name: label, status: "pass", detail: totalLine ? totalLine.trim() : "" })
-        return
-      }
-      const failures = lines.filter((line) => line.trimStart().startsWith("FAIL"))
-      resolve({
-        name: label,
-        status: "fail",
-        detail: failures.length
-          ? failures.slice(0, 3).join(" | ")
-          : totalLine?.trim() || `exit code ${code}`,
-      })
+      resolve(classifySuite(label, code, text))
     })
   })
 }
@@ -400,10 +384,10 @@ async function main() {
         checks.push({ name: suite.label, status: "skip", detail: "--skip-slow" })
         continue
       }
-      const check = await runSuite(suite)
-      const mark = check.status === "pass" ? "PASS" : "FAIL"
-      console.log(`${mark} ${check.name}${check.detail ? ` (${check.detail})` : ""}`)
-      checks.push(check)
+      for (const check of await runSuite(suite)) {
+        console.log(`${check.status.toUpperCase()} ${check.name}${check.detail ? ` (${check.detail})` : ""}`)
+        checks.push(check)
+      }
     }
   } catch (err) {
     fatalError = err

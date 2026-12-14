@@ -325,8 +325,9 @@ await check("walk: the time budget stops the walk and reports reason `time`", as
   const f = new FakeFs()
   f.file("/root/d1/a.ts", "a")
   f.file("/root/d2/b.ts", "b")
-  f.readdirDelayMs = 40
-  const r = await walk(f, ops, "/root", { maxMillis: 5, concurrency: 1 })
+  // Wide margins (4x, 150 ms of slack) keep this stable on loaded CI runners.
+  f.readdirDelayMs = 200
+  const r = await walk(f, ops, "/root", { maxMillis: 50, concurrency: 1 })
   assert.deepEqual(r.files, [])
   assert.equal(r.truncated, true)
   assert.equal(r.reason, "time")
@@ -442,8 +443,8 @@ await check("search: maxMillis stops the scan and reports reason `time`", async 
   const f = new FakeFs()
   f.file("/root/a.txt", "needle")
   f.file("/root/b.txt", "needle")
-  f.readDelayMs = 40
-  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle", maxMillis: 5 })
+  f.readDelayMs = 200
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle", maxMillis: 50 })
   assert.equal(r.truncated, true)
   assert.equal(r.reason, "time")
   assert.equal(r.scannedFiles, 1)
@@ -505,12 +506,12 @@ await check("search: an exhausted time budget blames the walk when nothing was r
   const f = new FakeFs()
   f.file("/root/a.txt", "needle")
   f.dir("/root/sub")
-  f.readdirDelayMs = 40
+  f.readdirDelayMs = 200
   const r = await searchFiles(f, ops, {
     root: "/root",
     pattern: "needle",
-    maxMillis: 20,
-    walkLimits: { maxMillis: 20 },
+    maxMillis: 50,
+    walkLimits: { maxMillis: 50 },
   })
   assert.equal(r.scannedFiles, 0)
   assert.equal(r.truncated, true)

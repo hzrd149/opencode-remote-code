@@ -313,7 +313,9 @@ export async function runPluginSmokeWindows(opts: {
     workdir: WORKDIR,
     password,
     mirror: mirrorRoot,
-    debug: true,
+    // Debug logging always appends to the real ~/.opencode/remote-code-debug.log
+    // (src/log.ts resolves the home directory at load time); keep tests out of it.
+    debug: false,
   }
 
   /* ------------------------------ 1. setup ------------------------------- */
