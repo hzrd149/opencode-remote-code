@@ -58,8 +58,9 @@ Never log passwords or private-key paths.
 - Preserve PowerShell's plain-stderr catch, native exit-code propagation and
   absence of a trailing `exit 0` (which can discard formatted output on PS 5.1).
 - SSH channel `close`/`error` handlers belong on the channel, not `stream.stderr`.
-- Patch delete hunks currently empty files rather than unlinking them. Treat a
-  change to this behaviour as a separate functional change.
+- Patch delete hunks (`*** Delete File:` and unified `+++ /dev/null`) unlink the
+  file like native OpenCode; deleting a missing path fails before anything is
+  written.
 - Nothing is cached on the local disk: every tool call sees current remote state.
   Locks serialise tool calls within one backend only; other sessions or remote
   processes can still race, which atomic writes keep from truncating files.

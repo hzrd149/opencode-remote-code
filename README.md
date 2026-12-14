@@ -134,8 +134,7 @@ not slash-command text. Remote subagent delegation is disabled.
 - Remote files are mirrored locally as needed. There is no remote LSP, and
   SFTP searches can be slower than running ripgrep on the server.
 - Runtime sessions have isolated mirrors; fixed-target sessions share them.
-  Avoid concurrent edits to the same remote files. Currently,
-  `patch` delete hunks empty files rather than remove them; use `shell` to delete.
+  Avoid concurrent edits to the same remote files.
 
 ## Documentation
 

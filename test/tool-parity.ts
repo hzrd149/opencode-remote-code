@@ -335,6 +335,24 @@ await check("patch: Delete File of a missing path fails and creates nothing", as
   assert.equal(sftp.text("/proj/keep.ts"), "k\n", "no partial apply")
 })
 
+await check("patch: Delete File removes the file (native), with a D line and a deleted FileDiff", async () => {
+  const sftp = new FakeSftp()
+  sftp.file("/proj/gone.ts", "x\ny\n")
+  sftp.file("/proj/l1.bin.txt", Buffer.from([0xe9, 0x0a]))
+  const t = toolCtx(sftp)
+  const res = await t.patch.execute({ patchText: P("*** Delete File: gone.ts", "*** Delete File: l1.bin.txt") }, CALL)
+  assert.equal(sftp.nodes.has("/proj/gone.ts"), false, "deleted, not emptied")
+  assert.equal(sftp.nodes.has("/proj/l1.bin.txt"), false, "a non-UTF-8 file can be deleted")
+  assert.equal(res.content, "Success. Updated the following files:\nD gone.ts\nD l1.bin.txt")
+  assert.deepEqual(
+    [res.metadata.files[0].status, res.metadata.files[0].additions, res.metadata.files[0].deletions],
+    ["deleted", 0, 2]
+  )
+  sftp.file("/proj/u.ts", "u\n")
+  await t.patch.execute({ patchText: ["--- a/u.ts", "+++ /dev/null", "@@ -1 +0,0 @@", "-u", ""].join("\n") }, CALL)
+  assert.equal(sftp.nodes.has("/proj/u.ts"), false, "unified +++ /dev/null deletes too")
+})
+
 await check("patch: updating a non-UTF-8 file is refused; CRLF files stay CRLF", async () => {
   const sftp = new FakeSftp()
   sftp.file("/proj/l1.txt", Buffer.from([0x61, 0xe9, 0x0a]))

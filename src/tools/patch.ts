@@ -12,6 +12,8 @@
  *    applied *before* the single `edit` prompt (which carries the per-file
  *    diffs) and before anything is written: a hunk that does not apply leaves
  *    every file untouched;
+ *  - `*** Delete File:` unlinks the file (`RemoteFs.unlink`), like native
+ *    OpenCode; deleting a path that does not exist fails verification;
  *  - "move to" is `RemoteFs.rename()` (`posix-rename@openssh.com` when the
  *    server offers it, so an existing destination is replaced), followed by an
  *    atomic write of the patched content.
@@ -724,7 +726,8 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
               await writeText(ctx, op.moveTo, step.text, step.bom, false)
               done.push(`${resourceOf(op.path)} -> ${resourceOf(op.moveTo)}`)
             } else if (op.kind === "delete") {
-              await writeText(ctx, op.path, "", false, false)
+              // Native semantics: the file is removed (a symlink itself, not its target).
+              await ctx.fs.unlink(op.path)
               done.push(resourceOf(op.path))
             } else {
               await writeText(ctx, step.path, step.text, step.bom, step.created)
