@@ -109,13 +109,15 @@ const sftpOf = (client: ssh2.Client) =>
 /* the plugin's Windows command shape */
 /* -------------------------------------------------------------------------- */
 
-/** PowerShell script template matching src/platform/dialect-windows.ts. */
+/**
+ * PowerShell script template matching src/platform/dialect-windows.ts.
+ * The payload stays verbatim (indenting it would break here-string terminators,
+ * which must start at column 0) and there is no trailing `exit 0` (on PS 5.1 it
+ * discards output the format engine has not flushed yet).
+ */
 function buildScript(payload, workdir = WORKDIR) {
   const wd = String(workdir).replace(/'/g, "''") // PS single-quote escaping
   const body = String(payload)
-    .split("\n")
-    .map((line) => `  ${line}`)
-    .join("\n")
   return [
     `$ProgressPreference='SilentlyContinue'`,
     `$ErrorActionPreference='Stop'`,
@@ -130,7 +132,6 @@ function buildScript(payload, workdir = WORKDIR) {
     `  exit 1`,
     `}`,
     `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
-    `exit 0`,
     ``,
   ].join("\n")
 }
@@ -251,6 +252,12 @@ async function main() {
     })
     note("bare `Get-Location` is NOT used here: in PS 5.1 its table output is dropped when the")
     note("script ends with `exit` (see test/README.md); `(Get-Location).Path` is reliable.")
+
+    await check("exec: here-string terminators at column 0 survive the template", async () => {
+      const res = await runPayload(client, `$text = @'\nspike-here-string\n'@\nWrite-Output $text`)
+      assert.equal(res.code, 0, `exit code ${res.code}, stderr=${JSON.stringify(res.stderr)}`)
+      assert.match(res.stdout, /spike-here-string/)
+    })
 
     /* --------------------------- 2. Get-ChildItem ------------------------ */
 

@@ -1,7 +1,7 @@
 # Test harness
 
-The harness starts a local `ssh2.Server` with password authentication and real
-SFTP operations. No external SSH target is needed. `pnpm test` builds first:
+The harness starts a local `ssh2.Server` with password (and, when a test passes
+`authorizedKey`, public-key) authentication and real SFTP operations. No external SSH target is needed. `pnpm test` builds first:
 suites import the compiled plugin from `dist/`.
 
 ```sh
@@ -13,9 +13,11 @@ pnpm test --dialect=both      # requires Windows + PowerShell
 ## Runner options
 
 The default suite includes SSH-agent authentication, runtime routing and CLI unit
-checks. CLI checks cover caller-agent propagation, connect-before-attach ordering,
-failed connections, service/session selection, and child-process arguments and
-exit status. Runtime routing includes stale calls after reconnecting.
+checks. CLI checks cover caller-agent propagation (including the Windows OpenSSH agent
+pipe default), connect-before-attach ordering, reattaching to a session already
+connected to the same target, cleanup of sessions created by a failed connect,
+service/session selection, Windows `.cmd` shim spawning, and child-process
+arguments, SIGINT handling and exit status. Runtime routing includes stale calls after reconnecting.
 Optional real OpenCode V2 host tests use isolated configuration, a local
 SSH/SFTP server and temporary agents, without external model calls:
 
@@ -25,8 +27,11 @@ pnpm exec tsx test/cli-host.ts
 ```
 
 Build first; these require `opencode` on PATH (or `OPENCODE_BIN`) and POSIX
-OpenSSH tools. The CLI test verifies the caller agent overrides a stale service
-agent and failed connections cannot fall back to local file execution.
+OpenSSH tools; `MOCK_SSH_BASH` overrides the mock's shell. The CLI test verifies
+the caller agent overrides a stale service agent, the plugin wake leaves nothing
+in the session transcript, and failed connections cannot fall back to local file
+execution. Agent sockets live in the OS temporary directory because Unix socket
+paths are length-limited; other scratch data goes under `test/tmp/`.
 The runtime host test also uses a deterministic local chat endpoint to exercise
 all seven remote tools through Core's model/tool execution and output validation,
 plus native local delegation. This catches failures that direct `tool.execute()`
@@ -43,7 +48,9 @@ The runtime host test also exercises `/remote connect` with host-only defaults
 
 Unit suites run once; each requested dialect gets a fresh mock server and test
 directory, server conformance checks, and its plugin smoke suite. The runner
-prints PASS/FAIL/SKIP totals and exits nonzero on failure. Three POSIX-specific
+prints PASS/FAIL/SKIP totals and exits nonzero on failure. A unit suite that
+exits 0 but prints `SKIP ...` lines contributes SKIP checks (and counts as SKIP,
+not PASS, when it skipped everything). Three POSIX-specific
 server checks are skipped for Windows (stderr redirection, exit syntax and root
 path semantics).
 
@@ -68,6 +75,10 @@ the TypeScript runner are shipped as runtime dependencies.
 
 | Suites | Coverage |
 | --- | --- |
+| `cli` | Argument parsing, session directories, caller agent, reattach/cleanup, spawning the TUI |
+| `runtime-router` | Session routing phases, stale calls after reconnecting |
+| `ssh-agent-auth` | Agent configuration; real `ssh-agent` integration when OpenSSH tools exist |
+| `harness` | How the runner folds suite output (PASS/FAIL/SKIP) into its summary |
 | `system-prompt` | V2 source metadata, custom agents, skills/Code Mode preservation, remote POSIX/Windows context, idempotence and conflicting hooks |
 | `remote-path`, `path-mapper` | POSIX/Windows paths, containment, mirror namespaces |
 | `dialect` | Command encoding, staging, cleanup, output decoding |
@@ -77,6 +88,7 @@ the TypeScript runner are shipped as runtime dependencies.
 | `verify-mock-server` | Authentication, exec, SFTP round trips, path containment |
 | `plugin-smoke`, `plugin-smoke-windows` | Plugin registration and remote tools |
 | `spike-windows` | Standalone Windows transport checks; outside the runner |
+| `cli-host`, `runtime-host` | Opt-in real OpenCode V2 host tests; outside the runner |
 
 ## Mock filesystem and limitations
 
@@ -89,9 +101,12 @@ the TypeScript runner are shipped as runtime dependencies.
   project paths in the mock's execution copy to local fixture paths.
 - Exec is not sandboxed: absolute shell paths access the host filesystem.
   SFTP paths, in contrast, are mapped into the fixtures.
-- Authentication is password-only (`testuser` / `testpass` by default).
+- Authentication is by password (`testuser` / `testpass` by default) or, when
+  `authorizedKey` is given, by that public key (used with real `ssh-agent`s).
 - Permissions and ownership are simulated; filesystem case sensitivity depends
   on the host. SFTP implements a subset, without symlink creation or file locking.
+  `posix-rename@openssh.com` is handled, but ssh2 servers never advertise
+  extensions, so clients only send it when told the server supports it.
 - POSIX plugin smoke tests can report SKIP if the plugin cannot be imported;
   inspect skip reasons. Windows plugin smoke tests fail on missing builds.
 

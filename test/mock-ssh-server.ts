@@ -766,7 +766,8 @@ function attachSftp(sftp, { pathMap, log }) {
         if (!from) return
         const to = resolve(reqid, newPath)
         if (!to) return
-        await fsp.rm(from.localPath, { force: true }).catch(() => {})
+        // posix-rename replaces an existing target atomically; fs.rename does the
+        // same on POSIX and replaces existing files on Windows (MoveFileEx).
         await fsp.rename(from.localPath, to.localPath)
         return status(reqid, STATUS_CODE.OK)
       }

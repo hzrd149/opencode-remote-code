@@ -102,6 +102,10 @@ slugify_workdir() {
 # Format: ~/.opencode/remote-sessions/<host>_<remote_dir_slug>
 # Missing values are not an error: we still launch, with a placeholder name.
 HOST_ONLY=$(printf '%s\n' "$REMOTE_SSH" | grep -oE '[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+' | head -n1 | cut -d'@' -f2 || true)
+# `ssh host` / `ssh -p 22 host`: without user@, the destination is the last word.
+if [ -z "$HOST_ONLY" ] && [ -n "$REMOTE_SSH" ]; then
+  HOST_ONLY=$(printf '%s\n' "$REMOTE_SSH" | awk '{ print $NF }' | grep -E '^[a-zA-Z0-9._-]+$' | grep -v '^-' || true)
+fi
 [ -n "$HOST_ONLY" ] || HOST_ONLY="unknown"
 
 if [ -n "$REMOTE_WORKDIR" ]; then

@@ -277,6 +277,21 @@ export async function runVerification(opts: { port: number; user?: string; passw
     assert.ok(gone, "old path should not exist after rename")
   })
 
+  await check("sftp: posix-rename@openssh.com replaces the target and keeps the source content", async () => {
+    await call(sftp, "writeFile", "/sub/posix-from.txt", "from\n")
+    await call(sftp, "writeFile", "/sub/posix-to.txt", "old target\n")
+    // ssh2's server never advertises extensions in VERSION, so the client refuses
+    // ext_openssh_rename unless told the (mock) server handles it.
+    const extensions = (sftp as unknown as { _extensions: Record<string, string> })._extensions
+    extensions["posix-rename@openssh.com"] = "1"
+    await new Promise<void>((resolve, reject) =>
+      sftp.ext_openssh_rename("/sub/posix-from.txt", "/sub/posix-to.txt", (err) => (err ? reject(err) : resolve()))
+    )
+    assert.equal((await call(sftp, "readFile", "/sub/posix-to.txt")).toString("utf8"), "from\n")
+    await assert.rejects(call(sftp, "stat", "/sub/posix-from.txt"), undefined, "source should be gone")
+    await call(sftp, "unlink", "/sub/posix-to.txt")
+  })
+
   await check("sftp: lstat works", async () => {
     const st = await call(sftp, "lstat", "/hello.txt")
     assert.equal(st.isFile(), true)
@@ -412,10 +427,8 @@ export async function runVerification(opts: { port: number; user?: string; passw
 
   await check("traversal: attempts are recorded by the server", async () => {
     if (!server) return // standalone mode without stats handle: nothing to assert
-    assert.ok(
-      server.stats.pathViolations === 0 || server.stats.blockedPaths.length >= 0,
-      "stats getter broken"
-    )
+    assert.ok(Array.isArray(server.stats.blockedPaths), "stats.blockedPaths must be an array")
+    assert.ok(server.stats.pathViolations > 0, `expected pathViolations > 0, got ${server.stats.pathViolations}`)
     assert.ok(
       server.stats.blockedPaths.some((p) => String(p).includes("..")),
       `expected recorded escape attempts, got ${JSON.stringify(server.stats.blockedPaths)}`

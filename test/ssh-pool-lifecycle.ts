@@ -85,6 +85,8 @@ function makeConfig(port, extra = {}) {
     remoteWorkdir: REMOTE_DIR,
     mirrorRoot: path.join(TMP, "lifecycle-mirror"),
     active: true,
+    // Pool sizing is a plugin option (config.pool); REMOTE_POOL_* env is legacy.
+    pool: { command: 1, file: 1, stagger: 0 },
     ...extra,
   }
 }
@@ -94,7 +96,7 @@ async function loadPool() {
     return await import(pathToFileURL(DIST_POOL).href)
   } catch (err) {
     throw new Error(
-      `cannot import ${DIST_POOL} — run "npm run build" first (${err.message})`
+      `cannot import ${DIST_POOL} — run "pnpm run build" first (${err.message})`
     )
   }
 }
@@ -149,9 +151,6 @@ async function testFailureLeavesNoTimers() {
   const { createSSHPool } = await loadPool()
   const port = await closedPort()
 
-  process.env.REMOTE_POOL_COMMAND_SIZE = "1"
-  process.env.REMOTE_POOL_FILE_SIZE = "1"
-  process.env.REMOTE_POOL_STAGGER_MS = "0"
 
   const logs = captureLogs()
   const startedAt = Date.now()
@@ -223,6 +222,7 @@ const config = {
   remoteWorkdir: ".",
   mirrorRoot: ".",
   active: true,
+  pool: { command: 1, file: 1, stagger: 0 },
 }
 try {
   await createSSHPool(config)
@@ -235,12 +235,7 @@ try {
 `
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      REMOTE_POOL_COMMAND_SIZE: "1",
-      REMOTE_POOL_FILE_SIZE: "1",
-      REMOTE_POOL_STAGGER_MS: "0",
-    },
+    env: process.env,
     stdio: ["ignore", "pipe", "pipe"],
   })
 
@@ -276,12 +271,13 @@ try {
 async function testCloseIsIdempotentAndTerminal(server) {
   const { createSSHPool } = await loadPool()
 
-  process.env.REMOTE_POOL_COMMAND_SIZE = "2"
-  process.env.REMOTE_POOL_FILE_SIZE = "1"
-  process.env.REMOTE_POOL_STAGGER_MS = "0"
 
   const pool = await createSSHPool(
-    makeConfig(server.port, { password: server.password, user: server.user })
+    makeConfig(server.port, {
+      password: server.password,
+      user: server.user,
+      pool: { command: 2, file: 1, stagger: 0 },
+    })
   )
   try {
     const result = await pool.exec("echo hi")
@@ -318,11 +314,7 @@ async function testCloseIsIdempotentAndTerminal(server) {
 async function testQueuedWaiterRejectedOnClose(server) {
   const { createSSHPool } = await loadPool()
 
-  // Single command connection: the second exec has nowhere to go and queues.
-  process.env.REMOTE_POOL_COMMAND_SIZE = "1"
-  process.env.REMOTE_POOL_FILE_SIZE = "1"
-  process.env.REMOTE_POOL_STAGGER_MS = "0"
-
+  // Single command connection (makeConfig default): the second exec queues.
   const pool = await createSSHPool(
     makeConfig(server.port, { password: server.password, user: server.user })
   )
@@ -376,9 +368,6 @@ async function testQueuedWaiterRejectedOnClose(server) {
 async function testReplenishIsBounded(server) {
   const { createSSHPool } = await loadPool()
 
-  process.env.REMOTE_POOL_COMMAND_SIZE = "1"
-  process.env.REMOTE_POOL_FILE_SIZE = "1"
-  process.env.REMOTE_POOL_STAGGER_MS = "0"
 
   const pool = await createSSHPool(
     makeConfig(server.port, { password: server.password, user: server.user })
