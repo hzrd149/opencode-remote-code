@@ -1020,6 +1020,7 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
   const explicitProxy = explicitJump !== undefined || explicitCommand !== undefined
   const jumpRaw = explicitProxy ? explicitJump : cfg?.get("proxyjump")
   const commandRaw = explicitProxy ? explicitCommand : cfg?.get("proxycommand")
+  if (commandRaw !== undefined && !isNone(commandRaw)) assertProxyCommandTokensSafe(tokens)
   const proxyCommand =
     commandRaw === undefined || isNone(commandRaw) ? undefined : expandSshTokens(commandRaw, tokens)
   const proxyJump =
@@ -1264,6 +1265,27 @@ interface HopContext {
 }
 
 const MAX_JUMP_DEPTH = 8
+
+/**
+ * A ProxyCommand runs through the local shell after %h/%n/%r/%u expansion, and
+ * the host and user can come from model-supplied tool input (remote_connect,
+ * remote_subagent). Like OpenSSH 9.6+, refuse values that carry shell
+ * metacharacters (or start with "-") instead of letting them reach the shell.
+ */
+const UNSAFE_TOKEN_CHARS = /[\s'"`$;&<>|(){}\[\]*?!~#\\]/
+export function assertProxyCommandTokensSafe(tokens: Record<string, string>): void {
+  for (const key of ["h", "n", "r"]) {
+    const value = tokens[key]
+    if (value === undefined) continue
+    if (value.startsWith("-") || UNSAFE_TOKEN_CHARS.test(value)) {
+      throw new Error(
+        `Remote Code: refusing to run a ProxyCommand: the ${key === "r" ? "user" : "host"} name ` +
+          `contains characters that are unsafe in a local shell command.`
+      )
+    }
+  }
+}
+
 
 /** Resolve `ProxyJump` hops through ssh config (a hop's own ProxyJump chains in front). */
 function resolveHops(specs: ReturnType<typeof parseProxyJump>, ctx: HopContext): SSHHop[] {

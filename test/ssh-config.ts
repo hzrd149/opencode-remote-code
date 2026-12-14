@@ -391,6 +391,16 @@ await check("password: keyboard-interactive answered once with the password, nev
   assert.equal(auth.agentForward, false)
 })
 
+await check("ProxyCommand refuses shell metacharacters in model-reachable host/user tokens", () => {
+  const file = writeConfig("proxy-inject", ["Host *", "  ProxyCommand nc %h %p"].join("\n"))
+  for (const host of ["x$(touch pwned)", "a;b", "-oProxy", "x`id`"]) {
+    assert.throws(() => loadConfig({ host, user: "u", sshConfig: file }), /unsafe in a local shell command/, host)
+  }
+  assert.throws(() => loadConfig({ host: "ok", user: "u;id", sshConfig: file }), /user name/)
+  const fine = loadConfig({ host: "web-1.example.com", user: "deploy", sshConfig: file })!
+  assert.equal(fine.proxyCommand, "nc web-1.example.com 22")
+})
+
 fs.rmSync(TMP, { recursive: true, force: true })
 if (failures > 0) {
   console.log(`RESULT: FAIL (${failures})`)
