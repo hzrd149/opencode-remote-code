@@ -5,6 +5,7 @@ import type { RemoteConfig } from "./config.js"
 import { createHostVerifier } from "./known-hosts.js"
 import { resolveSSHAuth, agentAuthenticationError } from "./ssh-auth.js"
 import { parseSshOptions, resolveConnectSettings, type ConnectSettings } from "./ssh-options.js"
+import { openProxy } from "./ssh-proxy.js"
 import { quoteShell } from "./shell-quote.js"
 
 export interface PoolExecOptions {
@@ -307,11 +308,14 @@ export class ConnectionPool {
     const verifier = createHostVerifier(settings.hostKeyPolicy, this.config.host, this.config.port)
     return new Promise((resolve, reject) => {
       const client = new Client()
+      // ProxyJump / ProxyCommand transport (undefined: direct TCP); closed with the client.
+      const proxy = openProxy(this.config)
       let conn: Conn | undefined
       let resolved = false
       const fail = (err: Error) => {
         if (resolved) return
         resolved = true
+        proxy?.close()
         this.pendingConnects.delete(pending)
         clearTimeout(timer)
         // A connection that failed mid-handshake must not keep its socket.
@@ -377,15 +381,21 @@ export class ConnectionPool {
           }
         })
         .on("close", () => {
+          proxy?.close()
           fail(new SSHTransportError("SSH connection closed during handshake"))
           if (conn) this.dropConn(conn, new SSHTransportError("SSH connection closed (connection lost?)"))
         })
 
-      try {
-        client.connect(connConfig as Parameters<Client["connect"]>[0])
-      } catch (err) {
-        fail(err as Error)
+      const connect = (sock?: unknown) => {
+        if (resolved) return
+        try {
+          client.connect({ ...connConfig, ...(sock ? { sock } : {}) } as Parameters<Client["connect"]>[0])
+        } catch (err) {
+          fail(err as Error)
+        }
       }
+      if (proxy) proxy.sock.then(connect, (err: Error) => fail(err))
+      else connect()
     })
   }
 

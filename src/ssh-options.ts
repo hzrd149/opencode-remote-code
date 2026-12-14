@@ -2,9 +2,11 @@
  * Map the whitelisted OpenSSH `-o` options (`RemoteConfig.extraOptions`, shaped
  * `["-o", "Key=Value", …]` by config.ts) onto ssh2 connection settings.
  *
- * Like OpenSSH, the first occurrence of a keyword wins. `IdentitiesOnly` is
- * accepted by the parser but not enforced yet (agent key filtering is a
- * separate change); `HostKeyAlgorithms` is handled by `buildAlgorithms()`.
+ * Like OpenSSH, the first occurrence of a keyword wins: config.ts orders the
+ * list as structured plugin options, then `-o` options from the ssh string,
+ * then values from `~/.ssh/config`. `IdentitiesOnly` is enforced by
+ * `ssh-auth.ts` (agent key filtering); `HostKeyAlgorithms` is handled by
+ * `buildAlgorithms()`.
  */
 import os from "node:os"
 
