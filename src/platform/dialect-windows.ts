@@ -7,7 +7,8 @@
  *    It is embedded in a fixed template and shipped as
  *    `-EncodedCommand <base64(UTF-16LE(template))>`, which survives cmd.exe, the
  *    SSH channel and PowerShell's own parser without a single escape rule. The
- *    only interpolated value is `cwd`, and there we double `'` (PS rule).
+ *    only interpolated value is `cwd`, and there we double every PowerShell
+ *    single-quote character (`'` and U+2018..U+201B, see `quotePs`).
  *
  * 2. **stderr pollution.** An uncaught terminating error makes PS serialise the
  *    whole error into CLIXML (`#< CLIXML <Objs …>`), including source lines.
@@ -93,9 +94,14 @@ const PROMPT_HINT = [
   "Quote paths with single quotes. Paths may use forward slashes.",
 ].join("\n")
 
-/** PowerShell single-quoted string escaping: `'` -> `''`. */
-function quotePs(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+/**
+ * PowerShell single-quoted string literal. PowerShell treats the typographic
+ * quotes U+2018, U+2019, U+201A and U+201B exactly like `'` (each one opens,
+ * closes or, doubled, escapes a single-quoted string), so every one of them is
+ * doubled, not only ASCII `'`; otherwise `x’+$(cmd)+’` breaks out of the literal.
+ */
+export function quotePs(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`
 }
 
 const HOISTABLE_RE = /^\s*(?:using\s+(?:namespace|module|assembly)\s|#requires\b)/i
