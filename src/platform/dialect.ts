@@ -25,10 +25,17 @@ export interface ExecOptions {
 export interface StagedScript {
   /** The command string to hand to `ssh2.exec()`. */
   command: string
-  /** Must be awaited after the command ran (temp script cleanup). */
+  /**
+   * Bytes the command expects on its stdin; pass them as `exec(command, { stdin })`.
+   * Windows sends scripts too long for the command line this way. Without it
+   * such a command fails fast ("expected the script on stdin").
+   */
+  stdin?: string
+  /** Must be awaited after the command ran, when present (temp script cleanup). */
   cleanup?: () => Promise<void>
 }
 
+/** No longer used by any dialect (oversized Windows scripts go over stdin); accepted for compatibility. */
 export interface DialectDeps {
   /** Upload `content` (already UTF-8 with BOM) to the absolute remote path `remotePath`. */
   upload(remotePath: string, content: string): Promise<void>
@@ -56,6 +63,7 @@ export interface RemoteDialect {
 /** Options accepted by `createDialect()`. */
 export interface DialectCreateOptions {
   pathOps?: RemotePathOps
+  /** Unused; accepted for compatibility. */
   deps?: DialectDeps
   /** Use PowerShell 7 (`pwsh.exe`) instead of Windows PowerShell 5.1. */
   pwsh?: boolean
@@ -67,9 +75,9 @@ export interface DialectCreateOptions {
   shell?: string
   /** POSIX only: the remote login shell (`$SHELL`, e.g. "/usr/bin/zsh") that receives the exec command. */
   loginShell?: string
-  /** Remote scratch dir for staged scripts (windows only, the detected `%TEMP%`). */
+  /** Unused (oversized Windows scripts go over stdin, nothing is staged); accepted for compatibility. */
   tempDir?: string
-  /** Windows only: further staging dirs tried, in order, when uploading to `tempDir` fails. */
+  /** Unused; accepted for compatibility. */
   tempDirFallbacks?: string[]
   /** Windows only: code pages tried, in order, for output that is not valid UTF-8 (e.g. [437, 1252]). */
   codePages?: number[]
@@ -78,7 +86,7 @@ export interface DialectCreateOptions {
 /**
  * Windows `exec` ultimately goes through `cmd.exe /c`, whose command line is
  * capped at ~8191 chars. Base64 of UTF-16LE inflates the script ~2.67x, so
- * anything above this budget is staged to a `.ps1` file over SFTP instead.
+ * anything above this budget is sent over the channel's stdin instead.
  * Declared in `dialect-windows.ts` and re-exported here (see that file's note).
  */
 export { ENCODED_COMMAND_MAX_LENGTH } from "./dialect-windows.js"

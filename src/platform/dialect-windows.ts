@@ -29,9 +29,23 @@
  * The success path deliberately ends *without* `exit 0`: on PS 5.1 a trailing
  * `exit` discards output that the format engine has not flushed yet (a bare
  * `Get-Location` prints nothing when stdout is redirected — measured).
+ *
+ * Oversized scripts: the command line cannot carry them, so the template goes
+ * over the exec channel's **stdin** (`StagedScript.stdin`) and a small fixed
+ * `-EncodedCommand` bootstrap runs it. `powershell -Command -` is deliberately
+ * NOT used: PS 5.1 executes a stdin script line by line as if typed at a
+ * prompt, so multi-line constructs (here-strings, `if`/`else` on separate
+ * lines, `try`/`catch` split over lines) need blank-line terminators and break.
+ * The bootstrap instead reads all of stdin through `$input` (the redirected
+ * stdin pipeline — the same mechanism Ansible's Windows-over-SSH bootstrap
+ * relies on), base64-decodes it as UTF-8 (base64 keeps it immune to the
+ * console input code page), parses it in one piece with
+ * `[ScriptBlock]::Create` and dot-sources it at the top level. The payload is
+ * the same template as the inline form, so the plain-stderr catch, native exit
+ * code propagation and the "no trailing `exit 0`" rule are unchanged: `exit`
+ * inside a dot-sourced script block ends the process with that code. Nothing is
+ * written to the remote disk, so nothing can be left behind.
  */
-import { randomBytes } from "node:crypto"
-
 import { windowsPathOps, type RemotePathOps } from "./path.js"
 import { decodeCodePage, decodeUtf8Strict } from "./codepage.js"
 import type {
@@ -50,7 +64,7 @@ import type {
  */
 export const ENCODED_COMMAND_MAX_LENGTH = 6000
 
-/** PS 5.1 flags shared by the inline and the staged form. */
+/** PS 5.1 flags shared by the inline form and the stdin bootstrap. */
 const PS_FLAGS = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass"
 
 const PRELUDE = [
@@ -92,8 +106,8 @@ const PREAMBLE_LINE_RE = /^\s*(?:#[^\n]*)?$/
  * (`using namespace|module|assembly`, `#requires`) and the rest. Only the
  * leading run of such lines (interleaved with blank/`#` comment lines) is
  * hoisted, verbatim, above the template prelude; everything else stays in the
- * `try` body. A top-level `param(...)` block is NOT hoisted: an inline or
- * staged tool script never receives arguments, so it has no use.
+ * `try` body. A top-level `param(...)` block is NOT hoisted: a tool script
+ * never receives arguments, so it has no use.
  */
 export function splitHoistable(script: string): { hoisted: string[]; body: string } {
   const lines = script.split("\n")
@@ -112,16 +126,10 @@ export function splitHoistable(script: string): { hoisted: string[]; body: strin
 /**
  * The validated PS 5.1 template. The payload is embedded **verbatim**: adding
  * indentation would break here-strings, whose terminator must start at column 0.
- * `selfDelete` is for staged `.ps1` files: PowerShell has parsed the whole
- * file before its first statement runs, so the file can remove itself at once
- * and nothing is left behind even if the process is killed mid-run.
  */
-function buildTemplate(script: string, cwd?: string, selfDelete = false): string {
+function buildTemplate(script: string, cwd?: string): string {
   const { hoisted, body } = splitHoistable(script)
   const lines = [...hoisted]
-  if (selfDelete) {
-    lines.push("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue")
-  }
   lines.push(...PRELUDE, "try {")
   if (cwd) {
     lines.push(`  Set-Location -LiteralPath ${quotePs(cwd)} -ErrorAction Stop`)
@@ -131,33 +139,34 @@ function buildTemplate(script: string, cwd?: string, selfDelete = false): string
   return `${lines.join("\n")}\n`
 }
 
-/**
- * Staged paths made only of these characters are passed as `-File "<path>"`
- * (the validated form): nothing in them is special to cmd.exe or to PowerShell
- * inside double quotes, whichever default shell the OpenSSH server uses.
- */
-const FILE_ARG_SAFE_RE = /^[A-Za-z0-9 _.\-:/~()]+$/
+/** Marker line identifying the stdin bootstrap (the mock server keys on it). */
+export const STDIN_BOOTSTRAP_MARKER = "# remote-code: script on stdin"
 
 /**
- * Tiny `-EncodedCommand` launcher for a staged script whose path is not
- * `FILE_ARG_SAFE_RE`-safe (`%`, `$`, backtick, quotes, non-ASCII, ...): `&`
- * with a PowerShell-quoted literal keeps the path away from cmd.exe `%VAR%` and
- * PowerShell `$`/backtick expansion entirely. `exit N` inside the script sets
- * `$LASTEXITCODE`, which is propagated.
+ * Fixed `-EncodedCommand` bootstrap for oversized scripts: reads the base64
+ * UTF-8 template from stdin, parses it whole and dot-sources it (see the file
+ * header). An empty stdin fails loudly instead of silently running nothing.
  */
-function buildLauncher(remotePath: string): string {
-  return (
-    [
-      "$ProgressPreference='SilentlyContinue'",
-      "$global:LASTEXITCODE=0",
-      `try { & ${quotePs(remotePath)} } catch {`,
-      "  [Console]::Error.WriteLine($_.Exception.Message)",
-      "  exit 1",
-      "}",
-      "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-    ].join("\n") + "\n"
-  )
-}
+const STDIN_BOOTSTRAP =
+  [
+    STDIN_BOOTSTRAP_MARKER,
+    "$ProgressPreference='SilentlyContinue'",
+    "$__ocPayload=(@($input) -join '').Trim()",
+    "if (-not $__ocPayload) {",
+    "  [Console]::Error.WriteLine('Remote Code: expected the PowerShell script on stdin but none arrived')",
+    "  exit 1",
+    "}",
+    "try {",
+    "  $__ocScript=[ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__ocPayload)))",
+    "} catch {",
+    "  $__ocError=$_.Exception",
+    "  if ($__ocError.InnerException) { $__ocError=$__ocError.InnerException }",
+    "  [Console]::Error.WriteLine($__ocError.Message)",
+    "  exit 1",
+    "}",
+    "Remove-Variable __ocPayload",
+    ". $__ocScript",
+  ].join("\n") + "\n"
 
 function encodeCommand(exe: string, script: string): string {
   return `${exe} ${PS_FLAGS} -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`
@@ -261,57 +270,10 @@ export function createWindowsDialect(opts: DialectCreateOptions = {}): RemoteDia
         return { command: inline }
       }
 
-      // ---- staging path: script goes to %TEMP%/oc-<128-bit hex>.ps1 over SFTP ----
-      const deps = opts.deps
-      const dirs = [opts.tempDir, ...(opts.tempDirFallbacks ?? [])]
-        .filter((d): d is string => typeof d === "string" && d !== "")
-        .map((d) => pathOps.normalize(d))
-        .filter((d, i, all) => all.findIndex((x) => pathOps.equals(x, d)) === i)
-      if (!deps || dirs.length === 0) {
-        throw new Error(
-          `PowerShell script exceeds the ${ENCODED_COMMAND_MAX_LENGTH}-char -EncodedCommand budget ` +
-            `(${base64Length} chars) and cannot be staged: ` +
-            `createDialect() requires both "deps" (upload/unlink) and "tempDir" for the staged fallback.`
-        )
-      }
-
-      // Windows PowerShell needs the BOM to read a .ps1 as UTF-8 (otherwise the ANSI code page).
-      const content = `\uFEFF${buildTemplate(script, cwd, true)}`
-      const name = `oc-${randomBytes(16).toString("hex")}.ps1`
-      let remotePath: string | undefined
-      let lastError: unknown
-      for (const dir of dirs) {
-        const candidate = pathOps.join(dir, name)
-        try {
-          await deps.upload(candidate, content)
-          remotePath = candidate
-          break
-        } catch (err) {
-          lastError = err
-        }
-      }
-      if (remotePath === undefined) {
-        const reason = lastError instanceof Error ? lastError.message : String(lastError)
-        throw new Error(
-          `PowerShell script exceeds the -EncodedCommand budget and could not be staged in ` +
-            `${dirs.join(", ")}: ${reason}`
-        )
-      }
-      const staged = remotePath
-
+      // ---- oversized: the template travels over stdin (nothing touches the remote disk) ----
       return {
-        command: FILE_ARG_SAFE_RE.test(staged)
-          ? `${exe} ${PS_FLAGS} -File "${staged}"`
-          : encodeCommand(exe, buildLauncher(staged)),
-        cleanup: async () => {
-          // The script normally deletes itself on start; this covers scripts that
-          // never started (parse errors, `#requires` failures, early kills).
-          try {
-            await deps.unlink(staged)
-          } catch {
-            // Best effort: a leftover temp script must never fail a tool call.
-          }
-        },
+        command: encodeCommand(exe, STDIN_BOOTSTRAP),
+        stdin: `${Buffer.from(buildTemplate(script, cwd), "utf8").toString("base64")}\n`,
       }
     },
 
