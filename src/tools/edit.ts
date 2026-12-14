@@ -18,6 +18,7 @@ import { createTwoFilesPatch, diffLines } from "diff"
 import { readFileWithBom, joinBom, splitBom } from "../bom.js"
 import { trimDiff } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { assertAction, authorizeExternal, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
 
@@ -429,14 +430,10 @@ export function createEditTool(ctx: RemoteToolContext): RemoteToolDefinition {
       }
 
       const remotePath = resolveRemotePath(ctx, args.filePath)
-      if (!ctx.mapper.isWithinWorkspace(remotePath)) {
-        await ctx.permission(identity, {
-          action: "edit",
-          resources: [remotePath],
-          save: [remotePath],
-          metadata: {},
-        })
-      }
+      // Outside the canonical workspace root: one `external_directory` prompt
+      // before the file is read. The `edit` prompt (with the diff) follows.
+      const target = await locate(ctx, remotePath, "file")
+      await authorizeExternal(ctx, identity, [target])
 
       // Lock key. `ensureLocal()` returns the same path (it maps through
       // `PathMapper.toLocal`, including any long-path prefix).
@@ -479,11 +476,9 @@ export function createEditTool(ctx: RemoteToolContext): RemoteToolDefinition {
           normalizeToLf(content),
           normalizeToLf(result)
         )
-        await ctx.permission(identity, {
+        await assertAction(ctx, identity, [target], {
           action: "edit",
-          resources: [remotePath],
-          save: [remotePath],
-          metadata: { diff: diffPreview },
+          metadata: { filepath: remotePath, diff: diffPreview },
         })
 
         const next = splitBom(result)
