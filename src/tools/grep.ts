@@ -19,8 +19,12 @@
  *     Line 7: const z = 3
  *
  * Differences from the shell implementation that the model can observe:
- *   - the regex dialect is JavaScript (not Rust/PCRE); leading `(?i)`/`(?m)`/`(?s)`
- *     are lifted into `RegExp` flags, anything else illegal fails loudly;
+ *   - the regex dialect is JavaScript (not Rust/PCRE); leading `(?i)`/`(?m)` are
+ *     lifted into `RegExp` flags, while `(?s)` and other inline flags are
+ *     rejected with an explanation (matching is line by line, so a match can
+ *     never span lines);
+ *   - lines longer than 64 Ki characters are matched on their prefix only, and
+ *     the output says how many such lines there were;
  *   - the byte budget (64 MiB), per-file size cap (2 MiB), match cap (100) and
  *     wall-clock budget (20 s) can cut the search short, and the output then
  *     says so instead of pretending the repo contains nothing.
@@ -116,7 +120,7 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const lines: string[] = []
       if (matches.length === 0) {
         if (!truncated) {
-          lines.push("No files found")
+          lines.push("No matches found")
         } else {
           lines.push(truncationNote(reason, budgetDetail(result), "grep"))
         }
@@ -141,6 +145,13 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
           lines.push("")
           lines.push(truncationNote(reason, budgetDetail(result), "grep"))
         }
+      }
+
+      if (result.longLines > 0) {
+        lines.push("")
+        lines.push(
+          `(${result.longLines} line${result.longLines === 1 ? " was" : "s were"} longer than 64K characters and only matched on their beginning.)`
+        )
       }
 
       return {

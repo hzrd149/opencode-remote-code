@@ -1,4 +1,3 @@
-import fs from "fs/promises"
 import type { SFTPWrapper } from "ssh2"
 
 import { describeRemoteConfig, redactSecrets, type RemoteConfig } from "./config.js"
@@ -6,9 +5,6 @@ import { createLogger } from "./log.js"
 import { createDialect } from "./platform/dialect.js"
 import { detectRemote } from "./platform/detect.js"
 import { createRemoteFs } from "./remote/fs.js"
-import { PathMapper } from "./mirror/path-mapper.js"
-import { ManifestManager } from "./mirror/manifest.js"
-import { SyncEngine } from "./mirror/sync.js"
 import { createSSHPool, type SSHPool } from "./ssh-pool.js"
 import { createEditTool } from "./tools/edit.js"
 import { createGlobTool } from "./tools/glob.js"
@@ -18,6 +14,7 @@ import { createReadTool } from "./tools/read.js"
 import { createShellTool } from "./tools/shell.js"
 import { createWriteTool } from "./tools/write.js"
 import type { RemoteToolContext } from "./tools/context.js"
+import { PathLocks } from "./tools/locks.js"
 import { applyRemoteContext } from "./system-prompt.js"
 import {
   createPermissionGateway,
@@ -61,23 +58,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
 
       const remoteFs = createRemoteFs(sshPool, detected.pathOps)
 
-      const mapper = new PathMapper({
-        mirrorRoot: config.mirrorRoot,
-        user: config.user,
-        host: config.host,
-        port: config.port,
-        remoteRoot: detected.workdir,
-        ops: detected.pathOps,
-      })
-
-      // The mirror is wiped on every start (correctness over cache): stale local
-      // copies must never be confused with remote state. The manifest lives
-      // inside the namespace, so the wipe has to happen before it is loaded.
-      await fs.rm(mapper.mirrorNamespace, { recursive: true, force: true }).catch(() => {})
-
-      const manifest = new ManifestManager(mapper, (m) => void logger.log(m))
-      await manifest.load()
-      const sync = new SyncEngine(remoteFs, mapper, manifest, (m) => void logger.log(m))
+      // File tools read and write directly over SFTP, in memory: there is no
+      // local mirror (and so nothing on the local disk to wipe, leak or go
+      // stale). `config.mirrorRoot` is accepted for compatibility but unused.
 
       // The only place the shell dialect is needed: staged scripts for oversized
       // PowerShell payloads go through SFTP, so `deps` is wired here.
@@ -91,7 +74,8 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         codePages: detected.codePages,
         deps: {
           upload: async (remotePath, content) => {
-            await remoteFs.writeFile(remotePath, Buffer.from(content, "utf8"))
+            // Uniquely named new file: nothing to protect, skip temp+rename.
+            await remoteFs.writeFile(remotePath, Buffer.from(content, "utf8"), { atomic: false })
           },
           unlink: (remotePath) => remoteFs.unlink(remotePath),
         },
@@ -103,10 +87,10 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         pool: sshPool,
         ops: detected.pathOps,
         remoteRoot: detected.workdir,
+        home: detected.home,
         dialect,
         fs: remoteFs,
-        mapper,
-        sync,
+        locks: new PathLocks(),
         permission,
         limits: { ...config.limits, shellTimeout: config.timeout },
         ignore: config.ignore,
@@ -141,7 +125,7 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         const stat = await remoteFs.stat(agentsPath)
         if (stat && stat.file && stat.size <= MAX_AGENTS_MD_BYTES) {
           const buf = await remoteFs.readFile(agentsPath)
-          if (!buf.includes(0)) agentsMd = dialect.decode(buf).trim() || undefined
+          if (!buf.includes(0)) agentsMd = dialect.decode(buf, "stdout").trim() || undefined
         }
       } catch (error) {
         await logger.log(`AGENTS.md not loaded: ${redactSecrets((error as Error).message, config)}`)
@@ -173,8 +157,7 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
       // 5. Cleanup (replaces V1's `session.deleted` handler).
       // ---------------------------------------------------------------------
       const close = async () => {
-        await logger.log("Plugin cleanup: saving manifest and closing SSH pool")
-        await manifest.save().catch(() => {})
+        await logger.log("Plugin cleanup: closing SSH pool")
         await sshPool?.close().catch(() => {})
       }
       return { tools, context, close, workdir: detected.workdir, platform: detected.kind,

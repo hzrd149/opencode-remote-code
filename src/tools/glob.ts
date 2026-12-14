@@ -72,6 +72,7 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
         ignore: ctx.ignore,
         maxDepth: ctx.limits.walkDepth,
         maxEntries: ctx.limits.walkEntries,
+        maxMillis: ctx.limits.searchMillis,
         includeDirs: false,
       })
 
@@ -104,6 +105,13 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
           ? `${shown.length} of ${matched.length} files`
           : `${walkResult.entries} entries visited`
         lines.push(truncationNote(reason, detail, "glob"))
+        if (capped && walkResult.truncated) {
+          // Both limits hit: the cap note alone would hide that the listing
+          // itself is incomplete (matches may exist beyond the walk).
+          lines.push(
+            truncationNote(walkResult.reason ?? "walk", `${walkResult.entries} entries visited`, "glob")
+          )
+        }
       } else if (lines.length === 0) {
         lines.push("No files found")
       }

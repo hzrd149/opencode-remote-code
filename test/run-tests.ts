@@ -3,7 +3,7 @@
  *
  *   1. runs the standalone unit suites as child processes (fast ones first):
  *        test/remote-path.ts, test/dialect.ts, test/detect.ts, test/glob-matcher.ts,
- *        test/remote-walk.ts, test/path-mapper.ts, test/plugin-entry.ts
+ *        test/remote-walk.ts, test/tool-files.ts, test/plugin-entry.ts
  *      and the slow one, test/ssh-pool-lifecycle.ts (skipped with --skip-slow)
  *   2. for every requested remote dialect (posix and/or windows):
  *        a. wipes and recreates test/tmp/{remote,local,mirror}
@@ -129,8 +129,8 @@ const UNIT_SUITES = [
   { script: "glob-matcher.ts", label: "glob matcher suite", slow: false },
   { script: "remote-walk.ts", label: "remote walk suite", slow: false },
   { script: "config-activate.ts", label: "config / activateIn suite", slow: false },
-  { script: "path-mapper.ts", label: "path-mapper suite", slow: false },
   { script: "tool-permissions.ts", label: "tool permission suite", slow: false },
+  { script: "tool-files.ts", label: "direct SFTP file tools suite", slow: false },
   { script: "plugin-entry.ts", label: "plugin entry suite", slow: false },
   { script: "harness.ts", label: "test harness suite", slow: false },
   { script: "ssh-pool-lifecycle.ts", label: "ssh-pool lifecycle suite", slow: true },
@@ -286,7 +286,7 @@ async function runSmoke(dialect: string, server: MockServer) {
   if (dialect === "windows") {
     return runPluginSmokeWindows({ ...common, mirrorRoot: MIRROR, prefix: "[windows] " })
   }
-  return runPluginSmoke({ port: server.port, user: server.user, password: server.password, prefix: "[posix] " })
+  return runPluginSmoke({ port: server.port, user: server.user, password: server.password, rootDir: server.rootDir, prefix: "[posix] " })
 }
 
 async function runDialect(dialect: string) {

@@ -1,26 +1,25 @@
 /**
- * `write` — create or overwrite one remote file via the local mirror.
+ * `write` — create or overwrite one remote file, directly over SFTP.
  *
- * Remote plumbing: the remote path is canonicalised by
- * `RemotePathOps` (through `resolveRemotePath`), the single file being written is
- * pulled with `SyncEngine.ensureLocal()` and pushed back with
- * `SyncEngine.commit()`. V2 re-sent every tracked file on every call; V3 touches
- * exactly one file per operation.
+ * The remote path is canonicalised by `RemotePathOps` (through
+ * `resolveRemotePath`). Under the per-path lock the current content (if any)
+ * is read into memory for the BOM, the line ending and the permission diff,
+ * then the new content is written with `RemoteFs.writeFile` (temp file +
+ * rename: a failed write leaves the original intact).
  *
  * Line endings: an existing file keeps its own ending (a CRLF file stays CRLF);
  * a new file is written with `"\n"` — never invent CRLF for a file we create.
  * The permission preview is built from LF-normalised text so it stays readable.
  */
-import fs from "node:fs/promises"
-import path from "node:path"
-
 import { createTwoFilesPatch } from "diff"
 
-import { readFileWithBom, joinBom, splitBom } from "../bom.js"
+import { splitBom } from "../bom.js"
 import { trimDiff } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
 import { assertAction, authorizeExternal, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
+import { readExistingText, writeText } from "./file-io.js"
+import { lockKey } from "./locks.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
 
 export function createWriteTool(ctx: RemoteToolContext): RemoteToolDefinition {
@@ -46,61 +45,42 @@ export function createWriteTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const target = await locate(ctx, remotePath, "file")
       await authorizeExternal(ctx, identity, [target])
 
-      // `ensureLocal()` deliberately materialises an *empty* local file when the
-      // remote one does not exist (that is how add-file works), so remote state —
-      // not the local mirror — decides whether this is a create or an overwrite.
-      const stat = await ctx.fs.stat(remotePath)
-      if (stat && stat.dir) {
-        throw new Error(`Remote Code: ${remotePath} is a directory, not a file`)
-      }
-      const existed = stat !== null
+      return ctx.locks.run([lockKey(ctx.ops, target.canonical)], async () => {
+        const current = await readExistingText(ctx, remotePath)
+        const existed = current !== null
+        const oldContent = current?.text ?? ""
 
-      const localPath = await ctx.sync.ensureLocal(remotePath)
+        // Preserve BOM: source.bom || next.bom (OpenCode semantics)
+        const bom = (current?.bom ?? false) || splitBom(args.content).bom
 
-      // Preserve BOM: source.bom || next.bom (OpenCode semantics)
-      let bom = false
-      let oldContent = ""
-      if (existed) {
-        try {
-          const existing = await readFileWithBom(fs, localPath)
-          bom = existing.bom
-          oldContent = existing.text
-        } catch {}
-      }
-      bom = bom || splitBom(args.content).bom
+        // Keep the file's own line ending; a new file defaults to LF.
+        const ending = existed ? detectLineEnding(oldContent) : "\n"
+        const newContent = applyLineEnding(splitBom(args.content).text, ending)
 
-      // Keep the file's own line ending; a new file defaults to LF.
-      const ending = existed ? detectLineEnding(oldContent) : "\n"
-      const newContent = applyLineEnding(args.content, ending)
+        // Diff preview for the permission request (LF-normalised: never show \r).
+        // A new file is diffed against "" so the preview shows all of it.
+        const diffPreview = generateDiffPreview(
+          remotePath,
+          existed ? normalizeToLf(oldContent) : "",
+          normalizeToLf(args.content)
+        )
 
-      // Build diff preview for permission request (LF-normalised: never show \r)
-      const newForPreview = normalizeToLf(args.content)
-      // A new file is diffed against "" so the preview shows all of it.
-      const diffPreview = generateDiffPreview(
-        remotePath,
-        existed ? normalizeToLf(oldContent) : "",
-        newForPreview
-      )
+        await assertAction(ctx, identity, [target], {
+          action: "edit",
+          metadata: { filepath: remotePath, diff: diffPreview },
+        })
 
-      await assertAction(ctx, identity, [target], {
-        action: "edit",
-        metadata: { filepath: remotePath, diff: diffPreview },
+        await writeText(ctx, remotePath, newContent, bom, !existed)
+
+        return {
+          content: "Wrote file successfully.",
+          metadata: {
+            title: remotePath,
+            filepath: remotePath,
+            exists: existed,
+          },
+        }
       })
-
-      await fs.mkdir(path.dirname(localPath), { recursive: true })
-      await fs.writeFile(localPath, joinBom(newContent, bom), "utf-8")
-
-      // Push just this file (creates the remote parent as needed)
-      await ctx.sync.commit(remotePath)
-
-      return {
-        content: "Wrote file successfully.",
-        metadata: {
-          title: remotePath,
-          filepath: remotePath,
-          exists: existed,
-        },
-      }
     },
   }
 }

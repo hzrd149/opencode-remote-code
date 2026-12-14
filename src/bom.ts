@@ -12,11 +12,16 @@ export function joinBom(text: string, bom: boolean): string {
   return BOM + stripped
 }
 
-export async function readFileWithBom(
-  fs: typeof import("fs/promises"),
-  filePath: string
-): Promise<{ bom: boolean; text: string }> {
-  const buf = await fs.readFile(filePath)
+/**
+ * Decode UTF-8 bytes and split off a leading BOM. `ignoreBOM: true` keeps the
+ * BOM in the decoded string so `splitBom` can see (and later restore) it.
+ */
+export function decodeWithBom(buf: Uint8Array): { bom: boolean; text: string } {
   const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(buf)
   return splitBom(text)
+}
+
+/** Inverse of `decodeWithBom`: UTF-8 bytes with the BOM restored when wanted. */
+export function encodeWithBom(text: string, bom: boolean): Buffer {
+  return Buffer.from(joinBom(text, bom), "utf-8")
 }

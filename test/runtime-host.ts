@@ -117,7 +117,6 @@ try {
   assert.doesNotMatch(JSON.stringify(model.results), /Tool result missing|tool\.execution|declared output|invalid value for its output schema/)
   assert.equal(await fs.readFile(path.join(tmp, "remote/pipeline-patch"), "utf8"), "patched")
   assert.match((await command(c, { action: "tool", args: { path: "sentinel" } })).content, /REMOTE ONLY/)
-  assert.equal((await fs.readdir(path.join(tmp, "mirror/runtime"))).length, 2)
   const written = await command(a, { action: "tool", tool: "write", args: { path: "created", content: "one" } })
   assert(!written.error, JSON.stringify(written))
   assert.equal(await fs.readFile(path.join(tmp, "remote/created"), "utf8"), "one")
