@@ -21,6 +21,7 @@
 import { matchGlob } from "../remote/glob.js"
 import { walk, type WalkFile } from "../remote/walk.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, truncationNote, type RemoteToolContext } from "./context.js"
 
 export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
@@ -44,7 +45,7 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
       additionalProperties: false,
     },
 
-    async execute(args, _call) {
+    async execute(args, call) {
       // The pattern is *only* ever a pattern — it is never fed to the path
       // layer. So an absolute-looking pattern (`/src/*.ts`, `C:/x/*.ts`) is
       // matched against the walk-relative path and simply finds nothing, which
@@ -56,6 +57,15 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
 
       // Resolved exactly once: every reported path is `join(searchDir, rel)`.
       const searchDir = args.path ? resolveRemotePath(ctx, args.path) : ctx.remoteRoot
+
+      // Native semantics: the pattern is the `glob` resource; a search
+      // directory outside the canonical workspace root needs `external_directory`.
+      const target = await locate(ctx, searchDir, "directory")
+      await authorize(ctx, call, [target], {
+        action: "glob",
+        resources: [pattern],
+        metadata: { pattern, root: target.resource, ...(args.path ? { path: args.path } : {}) },
+      })
       const limit = Math.max(1, ctx.limits.globResults)
 
       const walkResult = await walk(ctx.fs, ctx.ops, searchDir, {

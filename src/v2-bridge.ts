@@ -4,7 +4,8 @@
  * The tools are deliberately framework-free (`{ name, description, input, execute }`
  * with a plain JSON Schema), so they only need two things from the V2 context:
  *
- *  1. the typed identity of the current tool call (`sessionID` / `messageID` / `id`),
+ *  1. the typed identity of the current tool call (`sessionID` / `messageID` / `id`,
+ *     plus `agent` for agent-scoped rules and `signal` for cancellation),
  *  2. a way to ask for permission (`ctx.permission.assert`).
  *
  * Everything below is type-only except `createPermissionGateway`, which is
@@ -30,6 +31,13 @@ export interface ToolCallIdentity {
   readonly sessionID: AssertInput["sessionID"]
   readonly messageID: string
   readonly id: string
+  /** Agent running the call; forwarded so agent-scoped permission rules apply. */
+  readonly agent?: AssertInput["agent"]
+  /**
+   * Aborts when the call is cancelled. Carried through for transports that can
+   * honour it (e.g. remote exec); tools that ignore it still finish normally.
+   */
+  readonly signal?: AbortSignal
 }
 
 export interface PermissionRequest {
@@ -61,6 +69,7 @@ export function createPermissionGateway(permission: PermissionDomain): Permissio
     // as `optionalKey`, so an explicit `undefined` is not the same as omitting.
     await permission.assert({
       sessionID: identity.sessionID,
+      ...(identity.agent ? { agent: identity.agent } : {}),
       action: request.action,
       resources: request.resources,
       ...(request.save ? { save: request.save } : {}),

@@ -20,7 +20,8 @@ import fs from "node:fs/promises"
 import path from "node:path"
 
 import { readFileWithBom, joinBom, splitBom } from "../bom.js"
-import type { RemoteToolDefinition, ToolCallIdentity } from "../v2-bridge.js"
+import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
 
@@ -572,12 +573,12 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
 
       let files: PatchFile[]
       if (patchText.includes("*** Begin Patch")) {
-        files = await parseAndPrepareNative(patchText, ctx, identity)
+        files = parseAndPrepareNative(patchText, ctx)
         if (files.length === 0) {
-          files = await parseAndPrepareUnified(patchText, ctx, identity)
+          files = parseAndPrepareUnified(patchText, ctx)
         }
       } else {
-        files = await parseAndPrepareUnified(patchText, ctx, identity)
+        files = parseAndPrepareUnified(patchText, ctx)
       }
 
       if (files.length === 0) {
@@ -589,6 +590,22 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
         if (f.moveFrom) involvedPaths.add(f.moveFrom)
         involvedPaths.add(f.path)
       }
+
+      // One permission round for the whole patch, before any file is touched:
+      // every source and every `*** Move to:` destination, inside the
+      // workspace or not (one `external_directory` prompt covers all outside
+      // directories, then one `edit` prompt covers all files).
+      const targets = await Promise.all(
+        Array.from(involvedPaths, (p) => locate(ctx, p, "file"))
+      )
+      await authorize(ctx, identity, targets, {
+        action: "edit",
+        metadata: {
+          filepath: Array.from(involvedPaths).join(", "),
+          files: Array.from(involvedPaths),
+          diff: patchText.slice(0, 2000),
+        },
+      })
 
       // One file at a time: pull just this file, patch it, push just this file.
       for (const f of files) {
@@ -627,11 +644,7 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
   }
 }
 
-async function parseAndPrepareUnified(
-  patchText: string,
-  ctx: RemoteToolContext,
-  identity: ToolCallIdentity
-): Promise<PatchFile[]> {
+function parseAndPrepareUnified(patchText: string, ctx: RemoteToolContext): PatchFile[] {
   const parsed = parseUnifiedPatch(patchText)
   const result: PatchFile[] = []
 
@@ -640,14 +653,6 @@ async function parseAndPrepareUnified(
     if (!targetPath) continue
     const rp = normalizePatchPath(ctx, targetPath)
     if (!rp) continue
-    if (!ctx.mapper.isWithinWorkspace(rp)) {
-      await ctx.permission(identity, {
-        action: "edit",
-        resources: [rp],
-        save: [rp],
-        metadata: { diff: patchText.slice(0, 2000) },
-      })
-    }
     const hasNoNewlineMarker = detectNoNewlineAtEnd(file.hunks)
     result.push({
       path: rp,
@@ -658,25 +663,13 @@ async function parseAndPrepareUnified(
   return result
 }
 
-async function parseAndPrepareNative(
-  patchText: string,
-  ctx: RemoteToolContext,
-  identity: ToolCallIdentity
-): Promise<PatchFile[]> {
+function parseAndPrepareNative(patchText: string, ctx: RemoteToolContext): PatchFile[] {
   const hunks = parsePatch(patchText).hunks
   const result: PatchFile[] = []
 
   for (const hunk of hunks) {
     const rp = normalizePatchPath(ctx, hunk.path)
     if (!rp) continue
-    if (!ctx.mapper.isWithinWorkspace(rp)) {
-      await ctx.permission(identity, {
-        action: "edit",
-        resources: [rp],
-        save: [rp],
-        metadata: { diff: patchText.slice(0, 2000) },
-      })
-    }
 
     if (hunk.type === "add") {
       result.push({

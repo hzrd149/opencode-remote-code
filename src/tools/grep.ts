@@ -27,6 +27,7 @@
  */
 import { compileSearchPattern, searchFiles } from "../remote/search.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, truncationNote, type RemoteToolContext } from "./context.js"
 
 /** Matched line text is cut here so one minified file cannot flood the context. */
@@ -58,7 +59,7 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
       additionalProperties: false,
     },
 
-    async execute(args, _call) {
+    async execute(args, call) {
       const pattern = typeof args.pattern === "string" ? args.pattern : ""
       if (pattern.trim() === "") {
         throw new Error('Remote Code: grep requires a non-empty "pattern" string')
@@ -77,6 +78,20 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const include = typeof args.include === "string" && args.include.trim() !== ""
         ? args.include
         : undefined
+
+      // Native semantics: the pattern is the `grep` resource; a search
+      // directory outside the canonical workspace root needs `external_directory`.
+      const target = await locate(ctx, searchDir, "auto")
+      await authorize(ctx, call, [target], {
+        action: "grep",
+        resources: [pattern],
+        metadata: {
+          pattern,
+          root: target.resource,
+          ...(args.path ? { path: args.path } : {}),
+          ...(include ? { include } : {}),
+        },
+      })
 
       const result = await searchFiles(ctx.fs, ctx.ops, {
         root: searchDir,

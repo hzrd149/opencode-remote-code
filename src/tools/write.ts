@@ -19,6 +19,7 @@ import { createTwoFilesPatch } from "diff"
 import { readFileWithBom, joinBom, splitBom } from "../bom.js"
 import { trimDiff } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { assertAction, authorizeExternal, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
 
@@ -40,14 +41,10 @@ export function createWriteTool(ctx: RemoteToolContext): RemoteToolDefinition {
     },
     async execute(args, identity) {
       const remotePath = resolveRemotePath(ctx, args.filePath)
-      if (!ctx.mapper.isWithinWorkspace(remotePath)) {
-        await ctx.permission(identity, {
-          action: "edit",
-          resources: [remotePath],
-          save: [remotePath],
-          metadata: {},
-        })
-      }
+      // Outside the canonical workspace root: one `external_directory` prompt
+      // before the file is even read. The `edit` prompt (with the diff) follows.
+      const target = await locate(ctx, remotePath, "file")
+      await authorizeExternal(ctx, identity, [target])
 
       // `ensureLocal()` deliberately materialises an *empty* local file when the
       // remote one does not exist (that is how add-file works), so remote state —
@@ -78,15 +75,16 @@ export function createWriteTool(ctx: RemoteToolContext): RemoteToolDefinition {
 
       // Build diff preview for permission request (LF-normalised: never show \r)
       const newForPreview = normalizeToLf(args.content)
-      const diffPreview = existed
-        ? generateDiffPreview(remotePath, normalizeToLf(oldContent), newForPreview)
-        : `A ${remotePath}\n+ ${newForPreview.split("\n").slice(0, 10).join("\n+ ")}`
+      // A new file is diffed against "" so the preview shows all of it.
+      const diffPreview = generateDiffPreview(
+        remotePath,
+        existed ? normalizeToLf(oldContent) : "",
+        newForPreview
+      )
 
-      await ctx.permission(identity, {
+      await assertAction(ctx, identity, [target], {
         action: "edit",
-        resources: [remotePath],
-        save: [remotePath],
-        metadata: { diff: diffPreview },
+        metadata: { filepath: remotePath, diff: diffPreview },
       })
 
       await fs.mkdir(path.dirname(localPath), { recursive: true })

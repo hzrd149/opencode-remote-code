@@ -20,6 +20,7 @@
  */
 import type { ExecResult } from "../platform/dialect.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 
 /**
@@ -91,7 +92,7 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
       additionalProperties: false,
     },
 
-    async execute(args, _call) {
+    async execute(args, call) {
       const command = typeof args.command === "string" ? args.command : ""
       if (command.trim() === "") {
         throw new Error('Remote Code: shell requires a non-empty "command" string')
@@ -115,10 +116,25 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
       //    interpolates (and what the model sees back in errors).
       const cwd = args.workdir ? resolveRemotePath(ctx, args.workdir) : ctx.remoteRoot
 
-      // 3. Script -> one SSH exec command string (quoting / encoding / staging).
+      // 3. Permission, before anything touches the remote (the Windows dialect
+      //    may stage a script over SFTP in `buildCommand`). A workdir outside
+      //    the canonical workspace root also needs `external_directory`.
+      const target = await locate(ctx, cwd, "directory")
+      await authorize(ctx, call, [target], {
+        action: "shell",
+        resources: [command],
+        save: [],
+        metadata: {
+          command,
+          workdir: cwd,
+          ...(args.description !== undefined ? { description: args.description } : {}),
+        },
+      })
+
+      // 4. Script -> one SSH exec command string (quoting / encoding / staging).
       const staged = await ctx.dialect.buildCommand(command, { cwd, timeout })
 
-      // 4. Run it. `cleanup` is in a `finally` on purpose: when exec throws
+      // 5. Run it. `cleanup` is in a `finally` on purpose: when exec throws
       //    (timeout, dropped connection) the staged temp script must still go.
       let result: ExecResult
       const started = performance.now()
@@ -134,7 +150,7 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const stdout = result.stdout ?? ""
       const stderr = filterSshNoise(result.stderr ?? "")
 
-      // 5. A timeout is not an exit code: report it as its own failure.
+      // 6. A timeout is not an exit code: report it as its own failure.
       if (result.timedOut === true) {
         const parts: string[] = []
         if (stdout.trim() !== "") parts.push(stdout)
@@ -143,7 +159,7 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
         throw new Error(`Command timed out after ${timeout}ms${detail}`)
       }
 
-      // 6. Non-zero exit. Both streams are included (empty parts omitted) so the
+      // 7. Non-zero exit. Both streams are included (empty parts omitted) so the
       //    model can see *why* without a second round trip.
       if (result.exitCode !== 0) {
         const parts: string[] = []
@@ -155,7 +171,7 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
         )
       }
 
-      // 7. Success: stdout, plus stderr only when the command wrote something
+      // 8. Success: stdout, plus stderr only when the command wrote something
       //    there (warnings are information, not failure).
       let output = stdout
       if (stderr.trim() !== "") {

@@ -125,6 +125,7 @@ const UNIT_SUITES = [
   { script: "remote-walk.ts", label: "remote walk suite", slow: false },
   { script: "config-activate.ts", label: "config / activateIn suite", slow: false },
   { script: "path-mapper.ts", label: "path-mapper suite", slow: false },
+  { script: "tool-permissions.ts", label: "tool permission suite", slow: false },
   { script: "plugin-entry.ts", label: "plugin entry suite", slow: false },
   { script: "ssh-pool-lifecycle.ts", label: "ssh-pool lifecycle suite", slow: true },
 ]

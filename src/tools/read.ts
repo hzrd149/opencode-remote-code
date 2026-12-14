@@ -20,6 +20,7 @@ import fs from "node:fs/promises"
 
 import { isBinaryExtension } from "../remote/search.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 
 const DEFAULT_LIMIT = 2000
@@ -65,15 +66,10 @@ export function createReadTool(ctx: RemoteToolContext): RemoteToolDefinition {
     async execute(args, call) {
       const p = resolveRemotePath(ctx, args.filePath)
 
-      // Reading outside the workspace is allowed but asked for (§Permissions).
-      if (!ctx.mapper.isWithinWorkspace(p)) {
-        await ctx.permission(call, {
-          action: "read",
-          resources: [p],
-          save: [p],
-          metadata: {},
-        })
-      }
+      // Always asked (native default rules prompt for `*.env`); a target that
+      // resolves outside the workspace root also needs `external_directory`.
+      const target = await locate(ctx, p, "auto")
+      await authorize(ctx, call, [target], { action: "read" })
 
       const limit = countOr(args.limit, DEFAULT_LIMIT, 1)
       // 1-indexed on the way in, 0-indexed internally; a negative/NaN offset is
