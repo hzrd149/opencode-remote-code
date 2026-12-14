@@ -118,6 +118,8 @@ const UNIT_SUITES = [
   { script: "cli.ts", label: "CLI launcher suite", slow: false },
   { script: "runtime-router.ts", label: "runtime router suite", slow: false },
   { script: "ssh-agent-auth.ts", label: "SSH-agent authentication suite", slow: false },
+  { script: "known-hosts.ts", label: "host-key verification suite", slow: false },
+  { script: "ssh-pool-exec.ts", label: "ssh-pool exec/SFTP reliability suite", slow: false },
   { script: "system-prompt.ts", label: "remote context suite", slow: false },
   { script: "remote-path.ts", label: "remote path suite", slow: false },
   { script: "dialect.ts", label: "dialect suite", slow: false },

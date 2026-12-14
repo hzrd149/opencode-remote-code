@@ -1,7 +1,7 @@
 // Isolated real-agent integration: never connects to or modifies the user's agent.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
 import ssh2 from "ssh2"
@@ -79,8 +79,11 @@ try {
     }))
   })
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
-  const config = extra => loadConfig({ host: "127.0.0.1", port: server.address().port,
-    user: "test", pool: { command: 1, file: 1 }, ...extra })
+  // The test server reuses the client key as its host key; trust it explicitly.
+  const knownHosts = path.join(dir, "known_hosts")
+  writeFileSync(knownHosts, `[127.0.0.1]:${server.address().port} ssh-ed25519 ${parsed.getPublicSSH().toString("base64")}\n`)
+  const config = extra => ({ ...loadConfig({ host: "127.0.0.1", port: server.address().port,
+    user: "test", pool: { command: 1, file: 1 }, ...extra }), extraOptions: ["-o", `UserKnownHostsFile=${knownHosts}`] })
   async function connect(extra) {
     pool = await createSSHPool(config(extra))
     try {

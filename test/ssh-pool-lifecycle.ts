@@ -19,7 +19,7 @@ import fsp from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
-import { startMockServer } from "./mock-ssh-server.ts"
+import { mockKnownHostsFile, startMockServer } from "./mock-ssh-server.ts"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, "..")
@@ -80,7 +80,8 @@ function makeConfig(port, extra = {}) {
     host: "127.0.0.1",
     port,
     user: "testuser",
-    extraOptions: [],
+    // Verify the mock's host key through the known_hosts file it writes.
+    extraOptions: ["-o", `UserKnownHostsFile=${mockKnownHostsFile(port)}`],
     remoteWorkdir: REMOTE_DIR,
     mirrorRoot: path.join(TMP, "lifecycle-mirror"),
     active: true,
@@ -439,10 +440,12 @@ async function testReplenishIsBounded(server) {
       `replenish() kept logging after giving up: ${JSON.stringify(logs.counters.messages)}`
     )
 
+    // Giving up with no live connection must wake the queued waiter (C6),
+    // not leave it hanging until close().
+    const err = await expectReject(queued, "queued exec after replenish gave up", 2000)
+    assert.match(err.message, /could not reconnect/i, err.message)
     await pool.close()
-    const err = await expectReject(queued, "queued exec after outage + close", 2000)
-    assert.match(err.message, /closed|destroyed/i)
-    return `gave up after bounded retries, logs=${failLogs}`
+    return `gave up after bounded retries, logs=${failLogs}, waiter rejected`
   } finally {
     logs.restore()
     await pool.close().catch(() => {})

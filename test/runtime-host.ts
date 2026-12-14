@@ -16,6 +16,10 @@ const report = path.join(tmp, "report.json")
 const remote = await startMockServer({ rootDir: path.join(tmp, "remote"), bashPath: "/bin/bash", user: os.userInfo().username })
 await fs.writeFile(path.join(tmp, "remote", "sentinel"), "REMOTE ONLY")
 await fs.writeFile(path.join(tmp, "sentinel"), "LOCAL ONLY")
+// Runtime targets verify host keys against ~/.ssh/known_hosts: give the host a
+// private home that trusts the mock server.
+await fs.mkdir(path.join(tmp, "home/.ssh"), { recursive: true })
+await fs.writeFile(path.join(tmp, "home/.ssh/known_hosts"), remote.knownHostsLine + "\n")
 const model = await startToolModel([
   { name: "read", arguments: { path: "sentinel" } },
   { name: "glob", arguments: { pattern: "sentinel" } },
@@ -28,6 +32,7 @@ const model = await startToolModel([
 const child = spawn(process.env.OPENCODE_BIN ?? "opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
   cwd: tmp,
   env: { ...process.env, OPENCODE_DB: ":memory:", XDG_CONFIG_HOME: path.join(tmp, "config"),
+    HOME: path.join(tmp, "home"), USERPROFILE: path.join(tmp, "home"),
     XDG_DATA_HOME: path.join(tmp, "data"), XDG_STATE_HOME: path.join(tmp, "state"),
     RUNTIME_TEST_REPORT: report,
     OPENCODE_CONFIG_CONTENT: JSON.stringify({

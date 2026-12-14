@@ -441,8 +441,39 @@ function applySshOption(spec: string, extraOptions: string[]): void {
     return
   }
 
+  const invalid = invalidSshOptionValue(canonical, rawValue)
+  if (invalid !== undefined) {
+    // Ignoring an invalid StrictHostKeyChecking value leaves the strict default.
+    warnOnce(`option-invalid:${lower}`, `options.ssh: ignoring "${rawKey}=${rawValue}": ${invalid}.`)
+    return
+  }
+  if (canonical === "IdentitiesOnly") {
+    warnOnce(
+      "option-identitiesonly",
+      `options.ssh: "IdentitiesOnly" is accepted but not enforced yet; every agent key may be offered.`
+    )
+  }
+
   // ssh-pool.ts consumes this shape: ["-o", "Key=Value", "-o", "Key=Value", …]
   extraOptions.push("-o", `${canonical}=${rawValue}`)
+}
+
+/** Value check for the whitelisted `-o` options (see ssh-options.ts for their meaning). */
+function invalidSshOptionValue(canonical: string, value: string): string | undefined {
+  switch (canonical) {
+    case "StrictHostKeyChecking":
+      return /^(yes|no|ask|accept-new|off|true|false)$/i.test(value)
+        ? undefined
+        : `expected yes, accept-new or no`
+    case "ConnectTimeout":
+    case "ServerAliveInterval":
+    case "ServerAliveCountMax":
+      return /^\d+$/.test(value) ? undefined : `expected a whole number of ${canonical === "ServerAliveCountMax" ? "probes" : "seconds"}`
+    case "IdentitiesOnly":
+      return /^(yes|no|true|false)$/i.test(value) ? undefined : `expected yes or no`
+    default:
+      return undefined
+  }
 }
 
 function parseSshUrl(url: string): ParsedSshTarget {
