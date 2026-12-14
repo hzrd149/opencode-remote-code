@@ -79,9 +79,11 @@ export interface SSHPool {
    * channel): `fn` must not `end()` it or leave listeners attached to it.
    * Channel errors and unexpected closes reject every in-flight call (never
    * crash the process) and the next call reopens the channel; each call is
-   * bounded by `options.timeout`.
+   * bounded by `options.timeout`. `signal` aborts when the call times out, is
+   * aborted or loses its channel: `fn` must check it before every mutating
+   * request (and clean up), because the call only rejects once `fn` settles.
    */
-  withSftp<T>(fn: (sftp: SFTPWrapper) => Promise<T>, options?: SftpOptions): Promise<T>
+  withSftp<T>(fn: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<T>, options?: SftpOptions): Promise<T>
   close(): Promise<void>
 }
 
@@ -951,7 +953,7 @@ export async function createSSHPool(config: RemoteConfig, options: SSHPoolOption
       return execOnPool(pool, shellCommand, options)
     },
 
-    async withSftp<T>(fn: (sftp: SFTPWrapper) => Promise<T>, options: SftpOptions = {}): Promise<T> {
+    async withSftp<T>(fn: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<T>, options: SftpOptions = {}): Promise<T> {
       const attempts = options.idempotent ? 2 : 1
       let lastError: Error | undefined
       for (let attempt = 0; attempt < attempts; attempt++) {
@@ -983,11 +985,26 @@ export async function createSSHPool(config: RemoteConfig, options: SSHPoolOption
   }
 }
 
-/** One `withSftp` call on the shared session, bounded by its own timeout/abort. */
+/**
+ * Upper bound on how long a timed-out, aborted or channel-lost `withSftp` call
+ * waits for its `fn` to notice the cancellation before rejecting anyway (a
+ * wedged channel may never answer the request `fn` is awaiting).
+ */
+export const SFTP_CANCEL_GRACE_MS = 2_000
+
+/**
+ * One `withSftp` call on the shared session, bounded by its own timeout/abort.
+ *
+ * On timeout, abort or channel loss the `signal` handed to `fn` is aborted and
+ * the call rejects only once `fn` has settled (bounded by
+ * `SFTP_CANCEL_GRACE_MS`), so a write cannot keep running behind its caller's
+ * back (its path lock released, a late rename clobbering a newer write) and an
+ * idempotent retry does not overlap the first attempt.
+ */
 function runOnSftp<T>(
   pool: ConnectionPool,
   session: SftpSession,
-  fn: (sftp: SFTPWrapper) => Promise<T>,
+  fn: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<T>,
   options: SftpOptions
 ): Promise<T> {
   const { signal } = options
@@ -1004,6 +1021,8 @@ function runOnSftp<T>(
       reject(new SSHTransportError("SFTP channel closed unexpectedly (connection lost?)"))
       return
     }
+    const cancel = new AbortController()
+    let running: Promise<unknown> = Promise.resolve()
     let settled = false
     const settle = (action: () => void) => {
       if (settled) return
@@ -1013,19 +1032,35 @@ function runOnSftp<T>(
       session.inflight.delete(onChannelLoss)
       action()
     }
-    const onChannelLoss = (err: Error) => settle(() => reject(err))
+    /** Cancel `fn`, then reject once it has stopped (or the grace period ran out). */
+    const fail = (err: Error) => {
+      if (settled) return
+      settle(() => {
+        cancel.abort(err)
+        let grace: ReturnType<typeof setTimeout> | undefined
+        const stopped = new Promise<void>((done) => {
+          grace = setTimeout(done, SFTP_CANCEL_GRACE_MS)
+          running.then(() => done(), () => done())
+        })
+        void stopped.then(() => {
+          clearTimeout(grace)
+          reject(err)
+        })
+      })
+    }
+    const onChannelLoss = (err: Error) => fail(err)
     session.inflight.add(onChannelLoss)
     const opTimer = setTimeout(() => {
-      settle(() => reject(new SSHTransportError(`SFTP operation timed out after ${timeoutMs}ms`)))
+      fail(new SSHTransportError(`SFTP operation timed out after ${timeoutMs}ms`))
       // The channel (or sftp-server) may be wedged: let its other calls finish,
       // but route new ones to a fresh channel.
       pool.retireSftp(session)
     }, timeoutMs)
-    const onAbort = () => settle(() => reject(abortError(signal, "file operation")))
+    const onAbort = () => fail(abortError(signal, "file operation"))
     signal?.addEventListener("abort", onAbort, { once: true })
 
-    Promise.resolve()
-      .then(() => fn(session.sftp))
+    running = Promise.resolve()
+      .then(() => fn(session.sftp, cancel.signal))
       .then(
         (value) => settle(() => resolve(value)),
         (e) => settle(() => reject(e))

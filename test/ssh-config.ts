@@ -7,6 +7,7 @@
  * Usage: pnpm run build && npx tsx test/ssh-config.ts
  */
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
@@ -21,7 +22,7 @@ import {
   resolveSshConfig,
   sshPatternListMatch,
 } from "../dist/ssh-config.js"
-import { FilteredAgent, resolveSSHAuth, WINDOWS_OPENSSH_AGENT_PIPE } from "../dist/ssh-auth.js"
+import { FilteredAgent, MAX_KEY_FILE_BYTES, resolveSSHAuth, WINDOWS_OPENSSH_AGENT_PIPE } from "../dist/ssh-auth.js"
 import { parseSshOptions } from "../dist/ssh-options.js"
 
 const { utils } = ssh2
@@ -313,6 +314,32 @@ await check("encrypted key: actionable error without the path; passphrase option
     /cannot read the private key/.test(err.message) && !err.message.includes("missing_secret"))
   // The passphrase is redacted from text that may reach logs.
   assert.equal(redactSecrets("x correct horse y", { passphrase: "correct horse" }), "x <passphrase> y")
+})
+
+await check("key preflight refuses FIFOs, devices, directories and oversized files (no hang, no huge read, no path)", () => {
+  const refuse = (file: string, pattern: RegExp) => {
+    const started = Date.now()
+    assert.throws(() => resolveSSHAuth({ identity: file, agentDisabled: true, user: "u" }, {}), (err: Error) => {
+      assert.match(err.message, pattern)
+      assert.ok(!err.message.includes(file), err.message)
+      return true
+    })
+    assert.ok(Date.now() - started < 1000, `${file} took ${Date.now() - started}ms`)
+  }
+  refuse(keyDir, /not a regular file/)
+  const big = path.join(keyDir, "huge_secret")
+  fs.writeFileSync(big, Buffer.alloc(MAX_KEY_FILE_BYTES + 1, 0x41))
+  refuse(big, /too large/)
+  if (process.platform !== "win32") {
+    refuse("/dev/zero", /not a regular file/)
+    const fifo = path.join(keyDir, "fifo_secret")
+    const made = spawnSync("mkfifo", [fifo])
+    if (made.status === 0) {
+      refuse(fifo, /not a regular file/)
+      // An identity file from ssh config that is a FIFO is skipped/refused the same way.
+      assert.throws(() => resolveSSHAuth({ identityFiles: [fifo], agentDisabled: true, user: "u" }, {}), /not a regular file|no SSH-agent/)
+    }
+  }
 })
 
 /** A unix socket so the agent preflight accepts the path (no agent protocol is spoken). */

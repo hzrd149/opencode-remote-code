@@ -11,7 +11,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { createSSHPool } from "../dist/ssh-pool.js"
+import { createSSHPool, SFTP_CANCEL_GRACE_MS } from "../dist/ssh-pool.js"
 import { startMockServer } from "./mock-ssh-server.ts"
 
 if (process.platform === "win32") {
@@ -224,11 +224,32 @@ try {
         pool.withSftp(() => new Promise(() => {}), { timeout: 300 }),
         /SFTP operation timed out after 300ms/
       )
-      assert.ok(Date.now() - started < 2000)
+      // 300ms timeout + the bounded cancellation grace for an fn that never settles.
+      assert.ok(Date.now() - started < 300 + SFTP_CANCEL_GRACE_MS + 1500)
       const real = await pool.withSftp(
         (sftp) => new Promise<string>((res, rej) => sftp.realpath(".", (e, p) => (e ? rej(e) : res(p))))
       )
       assert.equal(typeof real, "string")
+    })
+  )
+
+  await check("SFTP: a timed-out call aborts fn's signal and rejects only after fn has stopped", () =>
+    withPool(async (pool) => {
+      let seen: AbortSignal | undefined
+      let finished = 0
+      let mutatedAfterCancel = false
+      await assert.rejects(
+        pool.withSftp(async (_sftp, signal) => {
+          seen = signal
+          await new Promise((r) => setTimeout(r, 600))
+          finished = Date.now()
+          if (!signal.aborted) mutatedAfterCancel = true // a cooperative fn stops here
+        }, { timeout: 150 }),
+        /SFTP operation timed out after 150ms/
+      )
+      assert.equal(seen?.aborted, true, "fn's signal is aborted on timeout")
+      assert.equal(mutatedAfterCancel, false)
+      assert.ok(finished > 0, "the rejection waited for fn to settle (a write's lock is held until it stops)")
     })
   )
 

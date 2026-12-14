@@ -4,8 +4,8 @@
  * the session lifecycle lives in `runtime.ts`, which supplies `RemoteToolApi`.
  *
  * Permission actions (OpenCode rules match them like any other action):
- *   remote_subagent    resources ["user@host:port:workdir"], save ["user@host:port"]
- *   remote_connect     resources ["user@host:port:workdir"], save ["user@host:port"]
+ *   remote_subagent    resources ["user@host:port:workdir"], save ["user@host:port:*"]
+ *   remote_connect     resources ["user@host:port:workdir"], save ["user@host:port:*"]
  *   remote_disconnect  resources ["user@host:port:workdir"] of the current target
  * `remote_status` only reports and asks for nothing. No tool accepts a password:
  * SSH agents, key files and plugin options are the only authentication sources.

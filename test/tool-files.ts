@@ -153,6 +153,32 @@ await check("writeFile: a failure mid-write leaves the original intact and remov
   assert.deepEqual(sftp.tempFiles(), [])
 })
 
+await check("writeFile: a call the pool cancelled (timeout/abort) stops writing, never renames, removes its temp file", async () => {
+  const sftp = new FakeSftp({ posixRename: true })
+  const original = "x".repeat(100_000)
+  sftp.file("/proj/big.txt", original)
+  const controller = new AbortController()
+  const write = sftp.write.bind(sftp)
+  let chunks = 0
+  sftp.write = (...args: Parameters<FakeSftp["write"]>) => {
+    // The pool times the call out while its first chunk is in flight.
+    if (++chunks === 1) controller.abort(new Error("SFTP operation timed out after 1ms"))
+    return write(...args)
+  }
+  const pool = { ...poolFor(sftp), withSftp: (fn: (s: unknown, signal: AbortSignal) => Promise<unknown>) => fn(sftp, controller.signal) }
+  const fs = createRemoteFs(pool as never, posixPathOps)
+  await assert.rejects(fs.writeFile("/proj/big.txt", Buffer.alloc(90_000, 0x79)), /timed out/)
+  assert.equal(chunks, 1, "no chunk is written after the cancellation")
+  assert.equal(sftp.calls.some((c) => c.startsWith("posix-rename ") || c.startsWith("rename ")), false, sftp.calls.join("\n"))
+  assert.equal(sftp.text("/proj/big.txt"), original)
+  assert.deepEqual(sftp.tempFiles(), [])
+  // Rename and unlink refuse to start once cancelled.
+  sftp.file("/proj/a.txt", "a")
+  await assert.rejects(fs.rename("/proj/a.txt", "/proj/b.txt"), /timed out/)
+  await assert.rejects(fs.unlink("/proj/a.txt"), /timed out/)
+  assert.equal(sftp.text("/proj/a.txt"), "a")
+})
+
 await check("writeFile: without posix-rename an existing target is replaced via backup, never lost", async () => {
   const sftp = new FakeSftp({ strictRename: true })
   sftp.file("/proj/a.txt", "old")
@@ -333,6 +359,24 @@ await check("read: no phantom last line; CR and BOM are not shown", async () => 
   assert.equal(res.content, "Read file /proj/c.txt, lines 1-2\n1: alpha\n2: beta")
   assert.deepEqual(res.output, { type: "text", offset: 1, content: "alpha\nbeta" })
   assert.equal(res.metadata.truncated, false)
+})
+
+await check("read: a transport retry that restarts the stream does not duplicate lines (window and tail)", async () => {
+  const sftp = new FakeSftp()
+  sftp.file("/proj/r.txt", "one\ntwo\nthree\n")
+  const t = toolCtx(sftp)
+  const real = t.ctx.fs.readStream
+  ;(t.ctx.fs as any).readStream = async (p: string, onChunk: (chunk: Buffer, position: number) => boolean | void) => {
+    // First attempt delivers part of the file, then the connection drops and
+    // the idempotent retry starts over at offset 0.
+    onChunk(Buffer.from("one\ntwo\n"), 0)
+    return real(p, onChunk)
+  }
+  const res = await t.read.execute({ filePath: "r.txt" }, CALL)
+  assert.equal(res.content, "Read file /proj/r.txt, lines 1-3\n1: one\n2: two\n3: three")
+  const tail = await t.read.execute({ filePath: "r.txt", offset: -2 }, CALL)
+  assert.match(String(tail.content), /^2: two\n3: three$/m)
+  assert.doesNotMatch(String(tail.content), /two[\s\S]*two/)
 })
 
 await check("read: a multi-byte character split across chunks decodes intact", async () => {

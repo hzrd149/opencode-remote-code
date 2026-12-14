@@ -275,12 +275,14 @@ type TextWindow =
  * until it returns `false` or the file ends. A trailing newline does not
  * produce an extra empty line; `\r` before `\n` and a leading BOM are dropped;
  * a single enormous line is never accumulated (only its first
- * `MAX_LINE_LENGTH + 1` characters are kept).
+ * `MAX_LINE_LENGTH + 1` characters are kept). A transport retry restarts the
+ * stream at offset 0: `onRestart` must then drop everything `onLine` collected.
  */
 async function streamLines(
   ctx: RemoteToolContext,
   p: string,
-  onLine: (line: string, index: number) => boolean
+  onLine: (line: string, index: number) => boolean,
+  onRestart: () => void
 ): Promise<{ kind: "text"; total?: number } | { kind: "media"; mime: string } | { kind: "binary"; reason: string }> {
   const fresh = () => ({
     sniff: undefined as Sniff | undefined,
@@ -321,7 +323,11 @@ async function streamLines(
   }
 
   const result = await ctx.fs.readStream(p, (chunk, position) => {
-    if (position === 0) st = fresh() // a transport retry restarts the stream
+    if (position === 0) {
+      // A transport retry restarts the stream: forget the first attempt's lines.
+      st = fresh()
+      onRestart()
+    }
     if (st.sniff === undefined) {
       st.sniff = sniffHead(chunk, ctx.ops.basename(p))
       if (st.sniff.kind !== "text") return false
@@ -357,9 +363,14 @@ async function streamLines(
 
 /** Lines `[offset, offset + limit)` (1-based), within the output byte cap. */
 async function readWindow(ctx: RemoteToolContext, p: string, offset: number, limit: number): Promise<TextWindow> {
-  const lines: string[] = []
+  let lines: string[] = []
   let bytes = 0
   let next: number | undefined
+  const restart = () => {
+    lines = []
+    bytes = 0
+    next = undefined
+  }
   const result = await streamLines(ctx, p, (line, index) => {
     if (index < offset - 1) return true
     if (lines.length >= limit) {
@@ -374,7 +385,7 @@ async function readWindow(ctx: RemoteToolContext, p: string, offset: number, lim
     lines.push(line)
     bytes += size
     return true
-  })
+  }, restart)
   if (result.kind !== "text") return result
   return {
     kind: "text",
@@ -387,12 +398,12 @@ async function readWindow(ctx: RemoteToolContext, p: string, offset: number, lim
 
 /** The last `count` lines (count ≤ one page), trimmed from the front to the byte cap. */
 async function readTail(ctx: RemoteToolContext, p: string, count: number): Promise<TextWindow> {
-  const ring: string[] = []
+  let ring: string[] = []
   const result = await streamLines(ctx, p, (line) => {
     ring.push(line)
     if (ring.length > count) ring.shift()
     return true
-  })
+  }, () => { ring = [] })
   if (result.kind !== "text") return result
   const total = result.total ?? ring.length
   let bytes = ring.reduce((sum, line, i) => sum + Buffer.byteLength(line, "utf-8") + (i > 0 ? 1 : 0), 0)

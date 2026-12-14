@@ -209,7 +209,7 @@ function setup(policy: Policy = () => "allow") {
     glob: createGlobTool(ctx as any),
     grep: createGrepTool(ctx as any),
   }
-  return { tools, asserts, effects, ctx }
+  return { tools, asserts, effects, ctx, fake }
 }
 
 const summary = (asserts: any[]) => asserts.map((a) => `${a.action}:${a.resources.join("|")}`)
@@ -428,6 +428,28 @@ async function main() {
       "external_directory:/home/u/other/*|/tmp/*",
       "edit:/home/u/other/one.ts|/home/u/other/two.ts|/tmp/three.ts",
     ])
+  })
+
+  await check("patch: deleting an outside symlink that points into the workspace asserts external_directory", async () => {
+    const h = setup(denyAction("external_directory"))
+    // /tmp/x/link -> <root>/src/a.ts: the link entry lives outside the workspace.
+    h.fake.dir("/tmp/x")
+    h.fake.link("/tmp/x/link", `${ROOT}/src/a.ts`)
+    const patchText = ["*** Begin Patch", "*** Delete File: /tmp/x/link", "*** End Patch"].join("\n")
+    await assert.rejects(h.tools.patch.execute({ patchText }, CALL), /denied: external_directory/)
+    assert.deepEqual(summary(h.asserts), ["external_directory:/tmp/x/*"])
+    assert.equal(h.effects.some((e) => e.startsWith("unlink:")), false)
+  })
+
+  await check("patch: deleting / moving an in-root symlink to an outside file asserts both entry and target", async () => {
+    const h = setup(denyAction("external_directory"))
+    const patchText = ["*** Begin Patch", "*** Delete File: link.txt", "*** End Patch"].join("\n")
+    await assert.rejects(h.tools.patch.execute({ patchText }, CALL), /denied: external_directory/)
+    assert.deepEqual(summary(h.asserts), ["external_directory:/etc/*"])
+    const moved = setup()
+    const move = ["*** Begin Patch", "*** Update File: src/a.ts", "*** Move to: /tmp/x/dest.ts", "@@", "-export const a = 1", "+export const a = 2", "*** End Patch"].join("\n")
+    await moved.tools.patch.execute({ patchText: move }, CALL)
+    assert.deepEqual(summary(moved.asserts), ["external_directory:/tmp/x/*", "edit:src/a.ts|/tmp/x/dest.ts"])
   })
 
   await check("patch: unified diff in workspace asserts edit", async () => {

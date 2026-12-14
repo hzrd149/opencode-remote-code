@@ -734,7 +734,7 @@ function makeStub({
     async exec() { throw new Error("unexpected exec in SFTP-only test") },
     async close() {},
     async withSftp(fn) {
-      return fn(sftp as unknown as SFTPWrapper)
+      return fn(sftp as unknown as SFTPWrapper, new AbortController().signal)
     },
   }
   return { pool, record, wasClosed: () => closed }
@@ -846,7 +846,7 @@ await check("createRemoteFs: mkdirp is one round trip when the directory exists"
             mtime: 0,
           })
         },
-      } as unknown as SFTPWrapper)
+      } as unknown as SFTPWrapper, new AbortController().signal)
     },
   }
   const fsApi = createRemoteFs(stubPool, ops)

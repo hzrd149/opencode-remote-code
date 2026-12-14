@@ -16,7 +16,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { createDialect, ENCODED_COMMAND_MAX_LENGTH } from "../dist/platform/dialect.js"
-import { splitHoistable } from "../dist/platform/dialect-windows.js"
+import { quotePs, splitHoistable } from "../dist/platform/dialect-windows.js"
 
 let pass = 0
 const failures = []
@@ -249,6 +249,17 @@ await check("windows buildCommand: single quote in cwd is doubled", async () => 
   const staged = await windows.buildCommand("Get-Location", { cwd: "C:/Users/o'brien" })
   const script = decodeEncodedCommand(staged.command)
   assert.ok(script.includes("Set-Location -LiteralPath 'C:/Users/o''brien' -ErrorAction Stop\n"))
+})
+
+await check("windows buildCommand: typographic single quotes (U+2018..U+201B) in cwd are doubled too", async () => {
+  // PowerShell treats ‘ ’ ‚ ‛ exactly like ': undoubled they end the literal and inject code.
+  const cwd = "C:/x\u2019+$(Remove-Item C:/important)+\u2018\u201A\u201B'"
+  const expected = "Set-Location -LiteralPath 'C:/x\u2019\u2019+$(Remove-Item C:/important)+\u2018\u2018\u201A\u201A\u201B\u201B''' -ErrorAction Stop\n"
+  const inline = decodeEncodedCommand((await windows.buildCommand("Get-Location", { cwd })).command)
+  assert.ok(inline.includes(expected), inline)
+  const long = await windows.buildCommand(LONG_SCRIPT, { cwd })
+  assert.ok(Buffer.from(long.stdin!.trim(), "base64").toString("utf8").includes(expected))
+  assert.equal(quotePs("a\u2018b"), "'a\u2018\u2018b'")
 })
 
 await check("windows buildCommand: pwsh:true uses pwsh.exe", async () => {

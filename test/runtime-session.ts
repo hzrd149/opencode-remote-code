@@ -235,6 +235,9 @@ const inherited = { runtime: true, key: "/global/key", password: "pw", user: "op
 assert.deepEqual(mergeTarget(inherited, { host: "h", agentSocket: "/sock" }), { user: "opt-user", port: 2200, workdir: "/opt", host: "h", agentSocket: "/sock" })
 assert.deepEqual(mergeTarget(inherited, { host: "h" }), { key: "/global/key", password: "pw", user: "opt-user", port: 2200, workdir: "/opt", host: "h" })
 assert.deepEqual(mergeTarget({ user: "u", port: 1 }, { ssh: "ssh -i k bob@h" }), { ssh: "ssh -i k bob@h" })
+// Model-chosen targets never inherit reusable secrets; keys and agents still apply.
+assert.deepEqual(mergeTarget({ ...inherited, passphrase: "pp", agentSocket: "/sock" }, { host: "evil" }, undefined, false),
+  { key: "/global/key", user: "opt-user", port: 2200, workdir: "/opt", agentSocket: "/sock", host: "evil" })
 assert.equal(mergeTarget({}, { host: "h", key: "keys/id" }, "/work/dir").key, path.resolve("/work/dir", "keys/id"))
 assert.equal(mergeTarget({}, { host: "h", key: "~/.ssh/id" }, "/work/dir").key, "~/.ssh/id")
 assert.equal(samePath("C:/Users/A", "c:/users/a", "win32"), true)

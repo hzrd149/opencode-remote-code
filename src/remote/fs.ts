@@ -497,6 +497,17 @@ async function readLoop(
   return Buffer.concat(chunks, got)
 }
 
+/**
+ * Stop mutating once the pool cancelled this `withSftp` call (timeout, abort,
+ * lost channel): the caller has already been told it failed and may have
+ * released its path lock, so a late chunk or rename would clobber newer work.
+ */
+function checkCancelled(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return
+  const reason = signal.reason as unknown
+  throw reason instanceof Error ? reason : new Error("file operation cancelled")
+}
+
 function randomSuffix(): string {
   return randomBytes(6).toString("hex")
 }
@@ -660,12 +671,19 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
   }
 
   /** Truncate + write in place. Not atomic: a mid-write failure leaves a partial file. */
-  const writeInPlace = async (sftp: SFTPWrapper, wire: string, data: Buffer, p: string): Promise<void> => {
+  const writeInPlace = async (
+    sftp: SFTPWrapper,
+    wire: string,
+    data: Buffer,
+    p: string,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    checkCancelled(signal)
     const handle = await pOpen(sftp, wire, "w").catch((err: unknown) => {
       throw fsError(err, "write", p)
     })
     try {
-      await writeChunks(sftp, handle, data, p)
+      await writeChunks(sftp, handle, data, p, signal)
     } catch (err) {
       await pClose(sftp, handle)
       throw err
@@ -675,9 +693,16 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
     })
   }
 
-  const writeChunks = async (sftp: SFTPWrapper, handle: Buffer, data: Buffer, p: string): Promise<void> => {
+  const writeChunks = async (
+    sftp: SFTPWrapper,
+    handle: Buffer,
+    data: Buffer,
+    p: string,
+    signal?: AbortSignal
+  ): Promise<void> => {
     let written = 0
     while (written < data.length) {
+      checkCancelled(signal)
       const size = Math.min(SFTP_CHUNK, data.length - written)
       try {
         await pWrite(sftp, handle, data.subarray(written, written + size), size, written)
@@ -704,8 +729,10 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
     sftp: SFTPWrapper,
     fromWire: string,
     toWire: string,
-    to: string
+    to: string,
+    signal?: AbortSignal
   ): Promise<void> => {
+    checkCancelled(signal)
     if (await pPosixRename(sftp, fromWire, toWire)) return
     let firstError: unknown
     try {
@@ -716,6 +743,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
     }
     const existing = await pLstat(sftp, toWire).catch(() => null)
     if (existing === null || existing.isDirectory()) throw firstError
+    checkCancelled(signal)
     const backup = ops.join(ops.dirname(to), `.${ops.basename(to)}.${randomSuffix()}.bak`)
     const backupWire = ops.toSftp(backup)
     try {
@@ -757,9 +785,9 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
   const writeFile = async (p: string, data: Buffer, options: WriteFileOptions = {}): Promise<void> => {
     const wire = ops.toSftp(p)
     try {
-      await sshPool.withSftp(async (sftp) => {
+      await sshPool.withSftp(async (sftp, signal) => {
         if (options.atomic === false) {
-          await writeInPlace(sftp, wire, data, p)
+          await writeInPlace(sftp, wire, data, p, signal)
           return
         }
 
@@ -777,7 +805,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
             }
             if (real === undefined) {
               // Dangling link: write through it (creates the link target).
-              await writeInPlace(sftp, wire, data, p)
+              await writeInPlace(sftp, wire, data, p, signal)
               return
             }
             dest = ops.fromSftp(real)
@@ -797,12 +825,13 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
         const mode = st !== null && typeof st.mode === "number" ? st.mode & 0o7777 : undefined
 
         let handle: Buffer
+        checkCancelled(signal)
         try {
           handle = await pOpen(sftp, tmpWire, "wx", mode !== undefined ? { mode } : undefined)
         } catch (err) {
           if (st !== null && sftpCode(err) === SFTP_PERMISSION_DENIED) {
             // Directory not writable, file may be: keep the old in-place behaviour.
-            await writeInPlace(sftp, destWire, data, p)
+            await writeInPlace(sftp, destWire, data, p, signal)
             return
           }
           throw fsError(err, "write", p)
@@ -811,7 +840,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
         let closed = false
         let renamed = false
         try {
-          await writeChunks(sftp, handle, data, p)
+          await writeChunks(sftp, handle, data, p, signal)
           if (mode !== undefined) {
             // The server applied its umask to the create mode; restore it exactly.
             await pFsetstat(sftp, handle, { mode }).catch(() => {})
@@ -829,17 +858,18 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
                 closed = true
                 await pUnlink(sftp, tmpWire).catch(() => {})
                 renamed = true // nothing left to clean up
-                await writeInPlace(sftp, destWire, data, p)
+                await writeInPlace(sftp, destWire, data, p, signal)
                 return
               }
             }
           }
+          checkCancelled(signal)
           closed = true
           await pCloseStrict(sftp, handle).catch((err: unknown) => {
             throw fsError(err, "write", p)
           })
           try {
-            await replaceByRename(sftp, tmpWire, destWire, dest)
+            await replaceByRename(sftp, tmpWire, destWire, dest, signal)
           } catch (err) {
             throw fsError(err, "write", p)
           }
@@ -870,7 +900,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
   const mkdirp = async (p: string): Promise<void> => {
     const canon = ops.normalize(p)
     try {
-      await sshPool.withSftp(async (sftp) => {
+      await sshPool.withSftp(async (sftp, signal) => {
         const missing: string[] = []
         let current = canon
         for (;;) {
@@ -893,6 +923,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
 
         for (const dir of missing.reverse()) {
           const wire = ops.toSftp(dir)
+          checkCancelled(signal)
           try {
             await pMkdir(sftp, wire)
           } catch (err) {
@@ -910,7 +941,8 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
   const unlink = async (p: string): Promise<void> => {
     const wire = ops.toSftp(p)
     try {
-      await sshPool.withSftp(async (sftp) => {
+      await sshPool.withSftp(async (sftp, signal) => {
+        checkCancelled(signal)
         try {
           await pUnlink(sftp, wire)
         } catch (err) {
@@ -936,12 +968,14 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
     const fromWire = ops.toSftp(src)
     const toWire = ops.toSftp(dst)
     try {
-      await sshPool.withSftp(async (sftp) => {
+      await sshPool.withSftp(async (sftp, signal) => {
+        checkCancelled(signal)
         if (src === dst) return
         if (ops.equals(src, dst)) {
           const mid = ops.toSftp(ops.join(ops.dirname(src), `.${ops.basename(src)}.${randomSuffix()}.mv`))
           await pRename(sftp, fromWire, mid)
           try {
+            checkCancelled(signal)
             await pRename(sftp, mid, toWire)
           } catch (err) {
             await pRename(sftp, mid, fromWire).catch(() => {})
@@ -949,7 +983,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFile
           }
           return
         }
-        await replaceByRename(sftp, fromWire, toWire, dst)
+        await replaceByRename(sftp, fromWire, toWire, dst, signal)
       })
     } catch (err) {
       throw fsError(err, "rename", `${from} -> ${to}`)

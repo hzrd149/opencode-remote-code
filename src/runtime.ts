@@ -24,6 +24,9 @@ const REMOTE_HELP = [
 ].join("\n")
 
 type Backend = Awaited<ReturnType<typeof createRemoteBackend>>
+/** Who chose a target: the user (RPC, /remote) or the model (remote_connect, remote_subagent). */
+type Origin = "user" | "model"
+
 /**
  * One SSH backend shared by a session and the subagent children that inherit
  * its target. Each session holds its own handle; the backend closes when the
@@ -104,14 +107,22 @@ export function samePath(a: string, b: string, platform = process.platform): boo
   return fold(a) === fold(b)
 }
 
+/** Reusable secrets: never sent to (or used for) a host the model picked. */
+const SECRET_KEYS = ["password", "passphrase", "keyPassphrase", "key-passphrase"]
+
 /**
  * Plugin options supply defaults for a runtime target. When the target picks an
  * authentication method, inherited credentials of any kind are dropped so a
  * global key/password can never override (or silently accompany) it.
+ * `inheritSecrets: false` (model-chosen targets) also drops the inherited
+ * password and passphrase; keys and agents stay (public-key authentication
+ * hands the server no reusable secret).
  */
-export function mergeTarget(options: Record<string, unknown>, target: Record<string, unknown>, directory?: string) {
+export function mergeTarget(options: Record<string, unknown>, target: Record<string, unknown>, directory?: string,
+  inheritSecrets = true) {
   const base: Record<string, unknown> = { ...options }
   delete base.runtime
+  if (!inheritSecrets) for (const key of SECRET_KEYS) delete base[key]
   const sshIdentity = typeof target.ssh === "string" && /(^|\s)-i/.test(target.ssh)
   if (sshIdentity || ["key", "password", "agentSocket"].some(key => target[key] !== undefined)) {
     for (const key of AUTH_KEYS) delete base[key]
@@ -157,6 +168,8 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       const parsed = parseMeta(meta)
       if (parsed) metas.set(sessionID, parsed)
       await ctx.storage.set(MARKER + sessionID, (parsed ?? metas.get(sessionID) ?? true) as Json)
+      // A new target supersedes an earlier explicit disconnect (the marker wins anyway).
+      await ctx.storage.remove(LOCAL + sessionID).catch(() => {})
     } else await ctx.storage.remove(MARKER + sessionID)
   })
   /**
@@ -249,22 +262,29 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
     const parent = router.connection(parentID)
     if (!parent || router.status(parentID) !== "connected") return false
     const meta = metas.get(parentID) ?? { host: parent.host, port: parent.port, user: parent.user, workdir: parent.workdir }
+    // Adopt first: a parent disconnect while this child connects releases it too.
+    adopt(parentID, id)
     try {
       await router.connect(id, async () => acquire(parent.shared), meta)
+      // The parent lost its target between acquire and now: do not outlive it.
+      if (router.connection(parentID)?.shared !== parent.shared) throw new Error("The parent's remote connection was closed")
     } catch (error) {
+      orphan(id)
       // The parent closed concurrently: stay blocked (never local).
-      if (router.status(id) !== "local") router.restore(id, blockedReason(`child of remote session ${parentID}: ${(error as Error).message}`, meta))
+      const reason = blockedReason(`child of remote session ${parentID}: ${(error as Error).message}`, meta)
+      if (router.connection(id)) await router.release(id, reason)
+      else if (router.status(id) !== "local") router.restore(id, reason)
       else await inherit(id, `child of remote session ${parentID}`, meta)
       return false
     }
-    adopt(parentID, id)
     lineage.set(id, Promise.resolve())
     if (readOnly.has(parentID)) await markReadOnly(id, true)
     void reload()
     return true
   }
   async function inspect(id: string, seen: Set<string>) {
-    if (await ctx.storage.get(LOCAL + id) !== undefined) return
+    // The marker wins over a (possibly stale) local choice: a session that was
+    // reconnected after a disconnect, here or in another instance, is remote.
     const stored = await ctx.storage.get(MARKER + id)
     if (stored !== undefined && stored !== null) {
       const meta = parseMeta(stored)
@@ -272,11 +292,22 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       router.block(id, blockedReason("remote session resumed here", meta))
       return
     }
-    const value = await ctx.session.get({ sessionID: id as never }) as { parentID?: string; fork?: { sessionID?: string } }
+    if (await ctx.storage.get(LOCAL + id) !== undefined) return
+    let value: { parentID?: string; fork?: { sessionID?: string } }
+    try {
+      value = await ctx.session.get({ sessionID: id as never }) as typeof value
+    } catch (error) {
+      // A deleted session (its marker, checked above, is gone too) has no
+      // lineage to pass on; any other failure fails closed (and is retried).
+      if ((error as { _tag?: unknown } | undefined)?._tag === "SessionNotFoundError") return
+      throw error
+    }
     const forked = value.fork?.sessionID
     for (const source of [forked, value.parentID]) {
       if (!source || seen.has(source)) continue
-      await guard(source, new Set([...seen, id])).catch(() => {})
+      // A failing lineage check (storage, session lookup) fails closed: it
+      // rejects this inspection too, which is not cached, so it is retried.
+      await guard(source, new Set([...seen, id]))
       if (router.status(source) === "local") continue
       // Forks copy a transcript and stay blocked; subagent children share the live target.
       if (source !== forked && await attach(id, source)) return
@@ -414,18 +445,40 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         workdir: backend.workdir, platform: backend.platform, host: backend.host, port: backend.port, user: backend.user,
       } : {}) }
     }
-    /** Input and environment checks that do not depend on a session. */
-    async function resolve(target: Record<string, unknown>): Promise<RemoteConfig> {
+    /**
+     * Targets the user connected to themselves (RPC, /remote): the only hosts a
+     * model-chosen target may send the plugin-option password/passphrase to.
+     */
+    const trusted = new Set<string>()
+    /** The merged target options, without inherited secrets for a model-chosen host. */
+    function merged(target: Record<string, unknown>, origin: Origin) {
+      return mergeTarget(options, target, ctx.location.directory, origin === "user")
+    }
+    /**
+     * Input and environment checks that do not depend on a session. Reads no
+     * key file or agent socket: model-originated callers assert permission on
+     * the result first, then run `preflight`.
+     */
+    async function prepare(target: Record<string, unknown>, origin: Origin): Promise<RemoteConfig> {
       if (configError) throw new Error(configError)
       // Refresh before checking: builtin registration can complete after setup.
       await ctx.tool.reload()
       await ctx.tool.list()
       if (NAMES.some(name => !native.has(name))) throw new Error("Host does not expose all seven native executors; runtime routing is unavailable")
-      const config = loadConfig(mergeTarget(options, target, ctx.location.directory))
+      let config = loadConfig(merged(target, origin))
       if (!config) throw new Error("A runtime ssh or host target is required")
+      // A model-chosen target equal to one the user connected to keeps the plugin-option secrets.
+      if (origin === "model" && trusted.has(describeTarget(metaOf(config)))) config = loadConfig(merged(target, "user")) ?? config
       if (config.activateIn.length > 0 && !isWithinActivateIn(config.activateIn, ctx.location.directory)) throw new Error("Location is outside activateIn")
-      // Auth preflight: a missing key or agent socket must not lock the session.
+      return config
+    }
+    /** Auth preflight: a missing key or agent socket must not lock the session. */
+    function preflight(config: RemoteConfig) {
       resolveSSHAuth(config)
+    }
+    async function resolve(target: Record<string, unknown>, origin: Origin): Promise<RemoteConfig> {
+      const config = await prepare(target, origin)
+      preflight(config)
       return config
     }
     function assertSelectable(id: string) {
@@ -452,11 +505,11 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         `${result.workdir ? ` (workdir ${result.workdir}, ${result.platform})` : ""}. From here on shell, glob, grep, read, write, ` +
         "edit and patch run on that remote host. `!` shell commands, @file attachments, skills, worktree and VCS views stay local."
     }
-    async function connectTarget(id: string, target: Record<string, unknown>) {
+    async function connectTarget(id: string, target: Record<string, unknown>, origin: Origin) {
       let config: RemoteConfig
       try {
         assertSelectable(id)
-        config = forSession(id, await resolve(target))
+        config = forSession(id, await resolve(target, origin))
       } catch (error) { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) }
       const meta = metaOf(config)
       try {
@@ -469,6 +522,7 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         }
         throw new Error(message)
       } finally { await ctx.tool.reload() }
+      if (origin === "user") trusted.add(describeTarget(meta))
       lineage.set(id, Promise.resolve())
       const result = status(id)
       await notify(id, connectedText(meta, result))
@@ -504,11 +558,11 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       const meta = metas.get(id)
       if (!meta) throw new Error("No stored target for this session; use /remote connect [user@]host")
       if (router.status(id) === "connected") throw new Error(`Already connected to ${describeTarget(meta)}`)
-      return connectTarget(id, { ...meta, ...overrides })
+      return connectTarget(id, { ...meta, ...overrides }, "user")
     }
     const api = {
       status: async (input: RuntimeSessionInput) => status(await session(input)),
-      connect: async (input: RuntimeConnectInput) => connectTarget(await session(input), input.target as Record<string, unknown>),
+      connect: async (input: RuntimeConnectInput) => connectTarget(await session(input), input.target as Record<string, unknown>, "user"),
       disconnect: async (input: RuntimeSessionInput) => disconnectSession(await session(input)),
       reconnect: async (input: RuntimeReconnectInput) =>
         reconnect(await session(input), (input.target ?? {}) as Record<string, unknown>),
@@ -519,7 +573,8 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
     async function assertPermission(call: ToolCall, action: string, meta: TargetMeta, metadata: Record<string, unknown>, save = true) {
       await ctx.permission.assert({
         sessionID: call.sessionID as never, ...(call.agent ? { agent: call.agent as never } : {}), action,
-        resources: [resourceOf(meta)], ...(save ? { save: [describeTarget(meta)] } : {}),
+        // "Always" covers every workdir on that target; resources carry the workdir.
+        resources: [resourceOf(meta)], ...(save ? { save: [`${describeTarget(meta)}:*`] } : {}),
         metadata: { target: resourceOf(meta), ...metadata },
         source: { type: "tool", messageID: call.messageID, id: call.id },
       })
@@ -554,13 +609,18 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         const target = input.host === undefined
           ? { ...(metas.get(call.sessionID) ?? { host: parent!.host, port: parent!.port, user: parent!.user }), ...overrides }
           : overrides
-        pending = await resolve(target)
+        pending = await prepare(target, "model")
           .catch(error => { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) })
         meta = metaOf(pending)
       }
+      // Permission first: nothing model-chosen (key file, agent socket) is touched before approval.
       await assertPermission(call, REMOTE_SUBAGENT, meta, {
         description: input.description, prompt: input.prompt, readOnly: wantReadOnly, ...(input.agent ? { agent: input.agent } : {}),
       })
+      if (pending) {
+        try { preflight(pending) }
+        catch (error) { throw new Error(redactSecrets((error as Error).message, pending)) }
+      }
       const child = await ctx.session.create({
         parentID: call.sessionID,
         title: `${input.description} (${describeTarget(meta)})`,
@@ -576,9 +636,13 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       const interrupt = () => { void ctx.session.interrupt({ sessionID: id as never }).catch(() => {}) }
       try {
         try {
+          // Adopt first: a parent disconnect while this child connects releases it too.
+          if (!pending) adopt(call.sessionID, id)
           await router.connect(id, open, meta)
           connected = true
-          if (!pending) adopt(call.sessionID, id)
+          if (!pending && router.connection(call.sessionID)?.shared !== parent!.shared) {
+            throw new Error("the parent's remote connection was closed")
+          }
         } catch (error) {
           throw new Error(`remote_subagent could not connect to ${describeTarget(meta)}; the subagent was not started: ` +
             redactSecrets((error as Error).message, pending ?? overrides))
@@ -604,8 +668,10 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         spawned.delete(id)
         orphan(id)
         if (connected) {
+          // Native subagents of the child share its backend: release them with it.
+          const released = await releaseChildren(id, "remote_subagent run finished")
           // Keep the marker: the finished child can be reopened with /remote reconnect, never locally.
-          if (await router.release(id, blockedReason(`remote_subagent run finished`, meta))) await reload()
+          if (await router.release(id, blockedReason(`remote_subagent run finished`, meta)) || released) await reload()
         } else {
           await router.forget(id).catch(() => {})
           await clearReadOnly(id)
@@ -621,10 +687,11 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         const id = await session({ sessionID: call.sessionID })
         assertSelectable(id)
         const target = targetOf(input)
-        const config = await resolve(target)
+        // No key file or agent socket is read before the user approves the target.
+        const config = await prepare(target, "model")
           .catch(error => { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) })
         await assertPermission(call, REMOTE_CONNECT, metaOf(config), {})
-        await connectTarget(id, target)
+        await connectTarget(id, target, "model")
         return { content: statusText(id) + " The change applies from your next step; do not retry calls from this step.",
           metadata: { ...status(id) } }
       },
