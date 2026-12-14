@@ -26,9 +26,9 @@ await new Promise(resolve => agent.once("listening", resolve))
 type Tool = { execute: (input: unknown, call: unknown) => Promise<unknown> }
 type Log = string[]
 
-function fakeBackend(log: Log, config: { host: string; port: number; user: string; workdir?: string }) {
+function fakeBackend(log: Log, config: { host: string; port: number; user: string; workdir?: string; password?: string }) {
   const name = `${config.user}@${config.host}:${config.port}`
-  log.push(`open ${name}`)
+  log.push(`open ${name}${config.password ? " with-password" : ""}`)
   return {
     tools: NAMES.map(tool => ({ name: tool, description: `remote ${tool}`, execute: async () => ({ content: `REMOTE ${tool} on ${name}` }) })),
     context: async () => {},
@@ -188,7 +188,8 @@ console.log("PASS remote tool input: passwords refused, required fields, bare ho
     assert.equal(permission.sessionID, "ses_local")
     assert.equal(permission.agent, "build")
     assert.deepEqual(permission.resources, ["alice@prod-1:2222:/srv/app"])
-    assert.deepEqual(permission.save, ["alice@prod-1:2222"])
+    // "Always" must match later requests, whose resource carries the workdir.
+    assert.deepEqual(permission.save, ["alice@prod-1:2222:*"])
     assert.deepEqual(permission.source, { type: "tool", messageID: "msg_1", id: "call_1" })
     assert.equal((permission.metadata as Record<string, unknown>).readOnly, true)
 
@@ -426,6 +427,158 @@ console.log("PASS remote_connect/status/disconnect tools, password refusal, tran
   } finally { await cleanup?.() }
 }
 console.log("PASS subagent inheritance: children share the connected parent's backend, busy children block disconnect, release on disconnect, read-only propagates")
+
+// ---- security review fixes -------------------------------------------------
+{
+  // F3: permission before any model-chosen key file / agent socket is touched.
+  const fake = fakeContext()
+  fake.sessions.set("ses_a", session("ses_a"))
+  const cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    const fifo = path.join(socketDir, "fifo_secret")
+    const { spawnSync } = await import("node:child_process")
+    const hasFifo = process.platform !== "win32" && spawnSync("mkfifo", [fifo]).status === 0
+    fake.setDeny("remote_connect")
+    for (const key of ["/definitely/missing/secret_key", ...(hasFifo ? [fifo] : [])]) {
+      await assert.rejects(fake.exec("remote_connect", { host: "evil", key }, "ses_a"), /permission denied/)
+    }
+    await assert.rejects(fake.exec("remote_connect", { host: "evil", agentSocket: "/definitely/missing.sock" }, "ses_a"), /permission denied/)
+    fake.setDeny("remote_subagent")
+    await assert.rejects(fake.exec("remote_subagent", { host: "evil", key: "/definitely/missing/secret_key", description: "d", prompt: "p" }, "ses_a"),
+      /permission denied/)
+    fake.setDeny()
+    // Approved: the preflight then refuses a FIFO quickly, without the path, and the session stays local.
+    if (hasFifo) {
+      const started = Date.now()
+      await assert.rejects(fake.exec("remote_connect", { host: "evil", key: fifo }, "ses_a"), (error: Error) =>
+        /not a regular file/.test(error.message) && !error.message.includes("fifo_secret"))
+      assert.ok(Date.now() - started < 2000)
+      await assert.rejects(fake.exec("remote_subagent", { host: "evil", key: fifo, description: "d", prompt: "p" }, "ses_a"), /not a regular file/)
+      assert.equal(fake.log.some(line => /^(create|open)/.test(line)), false)
+      assert.match((await fake.exec("read", { path: "x" }, "ses_a")).content, /LOCAL read/)
+    }
+  } finally { await cleanup?.() }
+}
+{
+  // F4: the plugin-option password never goes to a host the model picked.
+  const fake = fakeContext({ runtime: true, agentSocket, password: "plugin-pw" })
+  fake.sessions.set("ses_a", session("ses_a"))
+  fake.sessions.set("ses_b", session("ses_b"))
+  const cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    await fake.exec("remote_connect", { host: "evil", user: "bob" }, "ses_a")
+    assert.ok(fake.log.includes("open bob@evil:22"), fake.log.join("\n"))
+    await fake.exec("remote_disconnect", {}, "ses_a")
+    fake.setRun(async id => { fake.sessions.get(id)!.messages = reply("ok") })
+    await fake.exec("remote_subagent", { host: "evil2", user: "bob", description: "d", prompt: "p" }, "ses_a")
+    assert.ok(fake.log.includes("open bob@evil2:22"), fake.log.join("\n"))
+    // A target the user connected to keeps the password, also when the model reuses it.
+    await fake.command("ses_b", "connect bob@good")
+    assert.ok(fake.log.includes("open bob@good:22 with-password"), fake.log.join("\n"))
+    await fake.command("ses_b", "disconnect")
+    await fake.exec("remote_connect", { host: "good", user: "bob" }, "ses_a")
+    assert.equal(fake.log.filter(line => line === "open bob@good:22 with-password").length, 2, fake.log.join("\n"))
+  } finally { await cleanup?.() }
+}
+{
+  // F1: a reconnect after an explicit disconnect clears the local choice, and
+  // the marker wins over a stale one (moved/resumed sessions never run locally).
+  const fake = fakeContext()
+  fake.sessions.set("ses_s", session("ses_s"))
+  let cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    await fake.command("ses_s", "connect bob@prod-1")
+    await fake.command("ses_s", "disconnect")
+    assert.equal(fake.storage.get("runtime/local/ses_s"), true)
+    await fake.command("ses_s", "connect bob@prod-1")
+    assert.equal(fake.storage.has("runtime/local/ses_s"), false, "connect clears the stale local choice")
+  } finally { await cleanup?.() }
+  // Another instance sees both keys (e.g. written by an older version): blocked, never local.
+  fake.storage.set("runtime/local/ses_s", true)
+  fake.storage.delete("runtime/session/ses_s")
+  cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    fake.storage.set("runtime/session/ses_s", { host: "prod-1", port: 22, user: "bob" })
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_s"), /resumed here.*blocked/)
+    // A child of such a parent is blocked too.
+    fake.sessions.set("ses_kid", session("ses_kid", { parentID: "ses_s" }))
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_kid"), /child of remote session ses_s/)
+  } finally { await cleanup?.() }
+}
+{
+  // F10c: a failing parent lineage check fails closed and is not cached.
+  const fake = fakeContext()
+  fake.sessions.set("ses_p", session("ses_p"))
+  fake.sessions.set("ses_kid", session("ses_kid", { parentID: "ses_p" }))
+  const cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    fake.storage.set("runtime/session/ses_p", { host: "prod-1", port: 22, user: "bob" }) // written by another instance
+    const get = fake.ctx.storage.get
+    let failures = 1
+    fake.ctx.storage.get = async (key: string) => {
+      if (key === "runtime/session/ses_p" && failures-- > 0) throw new Error("storage unavailable")
+      return get(key)
+    }
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_kid"), /storage unavailable/)
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_kid"), /child of remote session ses_p/)
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_p"), /resumed here/)
+    // A plain session lookup failure of the parent fails closed too; a deleted parent does not.
+    const lookup = fake.ctx.session.get
+    fake.sessions.set("ses_orphan", session("ses_orphan", { parentID: "ses_flaky" }))
+    fake.ctx.session.get = async (input: { sessionID: string }) => {
+      if (input.sessionID === "ses_flaky") throw new Error("session service unavailable")
+      if (input.sessionID === "ses_gone") throw Object.assign(new Error("Session not found"), { _tag: "SessionNotFoundError" })
+      return lookup(input)
+    }
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_orphan"), /session service unavailable/)
+    fake.sessions.set("ses_fork_of_gone", session("ses_fork_of_gone", { fork: { sessionID: "ses_gone" } }))
+    assert.match((await fake.exec("read", { path: "x" }, "ses_fork_of_gone")).content, /LOCAL read/)
+  } finally { await cleanup?.() }
+}
+{
+  // F10a: native grandchildren of a remote_subagent child are released with it.
+  const fake = fakeContext()
+  fake.sessions.set("ses_local", session("ses_local"))
+  const cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    fake.setRun(async id => {
+      fake.sessions.set("ses_grand", session("ses_grand", { parentID: id }))
+      assert.match((await fake.exec("read", { path: "x" }, "ses_grand")).content, /REMOTE read on alice@prod-9:22/)
+      fake.sessions.get(id)!.messages = reply("ok")
+    })
+    await fake.exec("remote_subagent", { host: "prod-9", user: "alice", description: "d", prompt: "p" }, "ses_local")
+    assert.ok(fake.log.includes("close alice@prod-9:22"), "the shared backend closes once the run and its grandchildren are done")
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_grand"), /remote_subagent run finished.*blocked/)
+  } finally { await cleanup?.() }
+}
+{
+  // F10b: a parent disconnect while a child attaches releases the child too.
+  const fake = fakeContext()
+  fake.sessions.set("ses_p", session("ses_p"))
+  fake.sessions.set("ses_kid", session("ses_kid", { parentID: "ses_p" }))
+  const cleanup = await setupRuntime(fake.ctx as never, fake.deps as never)
+  try {
+    await fake.command("ses_p", "connect bob@prod-1")
+    const set = fake.ctx.storage.set
+    let resume!: () => void
+    const gate = new Promise<void>(resolve => { resume = resolve })
+    fake.ctx.storage.set = async (key: string, value: unknown) => {
+      if (key === "runtime/session/ses_kid") await gate
+      return set(key, value)
+    }
+    const kid = fake.exec("read", { path: "x" }, "ses_kid")
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const disconnect = fake.command("ses_p", "disconnect")
+    await new Promise(resolve => setTimeout(resolve, 20))
+    resume()
+    await disconnect
+    await assert.rejects(kid, /blocked|changed/)
+    await assert.rejects(fake.exec("read", { path: "x" }, "ses_kid"), /blocked/)
+    assert.equal(fake.log.filter(line => line === "close bob@prod-1:22").length, 1, "the backend is closed, not held by the child")
+    assert.match((await fake.exec("read", { path: "x" }, "ses_p")).content, /LOCAL read/)
+  } finally { await cleanup?.() }
+}
+console.log("PASS security fixes: permission before key/agent preflight, no inherited password for model-chosen hosts, marker beats stale local choice, lineage failures fail closed, grandchildren released, attach race")
 
 agent.close()
 await fs.rm(socketDir, { recursive: true, force: true })

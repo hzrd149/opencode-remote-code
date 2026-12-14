@@ -18,7 +18,7 @@
  * Agent forwarding is never enabled (zero-credential guarantee). Neither
  * passwords, passphrases nor private-key paths appear in any error message.
  */
-import { readFileSync, statSync } from "node:fs"
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import ssh2, { type AnyAuthMethod, type BaseAgent, type ConnectConfig, type ParsedKey } from "ssh2"
@@ -73,9 +73,44 @@ type LoadedKey =
   | { kind: "missing"; code: string }
   | { kind: "invalid"; reason: string }
 
+/** Private keys (even RSA-16384 with comments) are far below this; anything larger is not a key. */
+export const MAX_KEY_FILE_BYTES = 64 * 1024
+
+/** A key path that exists but is not something we will read (FIFO, device, directory, oversized). */
+class UnreadableKeyError extends Error {
+  constructor(readonly reason: string) {
+    super(reason)
+  }
+}
+
+/**
+ * Read a key file without trusting the path: opened non-blocking (a FIFO
+ * cannot hang the event loop), `fstat`ed on the open descriptor (no
+ * check-then-open race) and refused unless it is a regular file of at most
+ * `MAX_KEY_FILE_BYTES` (`/dev/zero` cannot trigger a huge synchronous read).
+ */
+export function readKeyFile(file: string): Buffer {
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) throw new UnreadableKeyError("it is not a regular file")
+    if (st.size > MAX_KEY_FILE_BYTES) throw new UnreadableKeyError("it is too large to be a private key")
+    const buf = Buffer.alloc(st.size)
+    let got = 0
+    while (got < buf.length) {
+      const n = readSync(fd, buf, got, buf.length - got, got)
+      if (n === 0) break
+      got += n
+    }
+    return buf.subarray(0, got)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 function readPublicBlob(file: string): Buffer | undefined {
   try {
-    const parsed = utils.parseKey(readFileSync(`${file}.pub`))
+    const parsed = utils.parseKey(readKeyFile(`${file}.pub`))
     const key = Array.isArray(parsed) ? parsed[0] : parsed
     if (!key || key instanceof Error) return undefined
     return key.getPublicSSH()
@@ -87,8 +122,9 @@ function readPublicBlob(file: string): Buffer | undefined {
 function loadKey(file: string, passphrase: string | undefined): LoadedKey {
   let data: Buffer
   try {
-    data = readFileSync(file)
+    data = readKeyFile(file)
   } catch (err) {
+    if (err instanceof UnreadableKeyError) return { kind: "invalid", reason: err.reason }
     return { kind: "missing", code: (err as NodeJS.ErrnoException).code ?? "unreadable" }
   }
   const parsed = utils.parseKey(data, passphrase)
