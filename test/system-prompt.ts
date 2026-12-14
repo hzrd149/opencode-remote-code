@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { applyBlockedContext, applyRemoteContext, type RemotePromptContext } from "../dist/system-prompt.js"
+import { applyBlockedContext, applyRemoteContext, remoteDelegation, type RemotePromptContext } from "../dist/system-prompt.js"
 
 const context: RemotePromptContext = {
   remoteRoot: "/srv/project",
@@ -103,6 +103,18 @@ applyRemoteContext(env.system, context)
 assert.match(env.instructions.text, /Remote host: alice@prod-1:2222/)
 assert.match(env.instructions.text, /remote machine alice@prod-1:2222/)
 assert.match(env.instructions.text, /`!` shell commands, `@file` attachments, skills,\nworktree tools, the VCS/)
+
+// Section 4.5: server-debugging guidance for a non-interactive SSH exec channel.
+assert.match(env.instructions.text, /Shell: bash/)
+assert.match(env.instructions.text, /no PTY/)
+assert.match(env.instructions.text, /stdin is closed/)
+for (const hint of ["`tail -f`", "`top`", "`less`", "`vim`", "journalctl --no-pager -n 200", "`top -bn1`", "`sudo -n`"]) {
+  assert.ok(env.instructions.text.includes(hint), hint)
+}
+assert.match(windows.instructions.text, /Get-WinEvent -LogName System -MaxEvents 200/)
+assert.doesNotMatch(windows.instructions.text, /journalctl/)
+assert.match(remoteDelegation("alice@prod-1:2222"), /subagent tool from this session inherit this remote target \(alice@prod-1:2222\)/)
+assert.match(remoteDelegation(), /remote_subagent tool \(read-only by default/)
 
 // H8: remote AGENTS.md is framed as untrusted data and cannot close its frame.
 const hostile = fixture()

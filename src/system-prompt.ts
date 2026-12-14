@@ -47,6 +47,47 @@ const LOCAL_SURFACES = [
   "results as describing the remote machine.",
 ].join("\n")
 
+/**
+ * Remote commands run over a plain SSH exec channel: no PTY, stdin at EOF, and
+ * output only returned when the command exits. Interactive or never-ending
+ * commands hang until the timeout, so steer the model to batch equivalents.
+ */
+function serverDebugging(ctx: RemotePromptContext): string {
+  const common = [
+    "Remote shell commands are non-interactive: there is no PTY (no terminal), stdin is closed, and output is only",
+    "returned when the command exits. Prompts for input fail or hang until the timeout, and nothing is streamed.",
+  ]
+  if (ctx.platform === "windows") {
+    return [
+      ...common,
+      "Avoid commands that wait for input or never exit (Read-Host, Get-Credential, Pause, Get-Content -Wait, interactive",
+      "editors). Prefer bounded queries such as `Get-WinEvent -LogName System -MaxEvents 200`,",
+      "`Get-Content <file> -Tail 200`, `Get-Process | Sort-Object CPU -Descending | Select-Object -First 20` and",
+      "`Get-Service <name>`.",
+    ].join("\n")
+  }
+  return [
+    ...common,
+    "Avoid following, paging or interactive commands (`tail -f`, `journalctl -f`, `top`, `htop`, `watch`, `less`, `more`,",
+    "`vim`/`nano`, `ssh`/`mysql`/`psql` shells without a query). Prefer bounded, batch forms such as",
+    "`journalctl --no-pager -n 200 -u <unit>`, `systemctl status --no-pager <unit>`, `tail -n 200 <file>`, `top -bn1`,",
+    "`ps aux --sort=-%cpu | head`, `git --no-pager log -n 20`, and `PAGER=cat` / `SYSTEMD_PAGER=` where useful.",
+    "Use `sudo -n` (never a password prompt); if it reports that a password is required, tell the user instead of retrying.",
+  ].join("\n")
+}
+
+/**
+ * Delegation guidance for runtime sessions: native subagents inherit the remote
+ * target, and the remote_* tools exist when the runtime registered them.
+ */
+export function remoteDelegation(target?: string): string {
+  return [
+    `Subagents started with the subagent tool from this session inherit this remote target${target ? ` (${target})` : ""} and`,
+    "share its SSH connection. To investigate a different host, use the remote_subagent tool (read-only by default: file",
+    "edits are denied and shell commands ask for approval); remote_status reports this session's target.",
+  ].join("\n")
+}
+
 function remoteEnvironment(ctx: RemotePromptContext): string {
   return [
     "Here is some useful information about the remote environment:",
@@ -68,6 +109,8 @@ function remoteEnvironment(ctx: RemotePromptContext): string {
     ctx.platform === "windows"
       ? "Absolute remote paths can reach other volumes (e.g. D:/proj); paths outside the workspace may ask for permission."
       : "Absolute remote paths can reach outside the workspace (e.g. /srv/data); those paths may ask for permission.",
+    "",
+    serverDebugging(ctx),
     ...(ctx.shellHint.trim() ? ["", ctx.shellHint.trim()] : []),
   ].join("\n")
 }
