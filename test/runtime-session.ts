@@ -19,7 +19,7 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
   const sessions = new Map<string, Record<string, unknown>>()
   const hooks = new Map<string, (event: unknown) => unknown>()
   const synthetic: { sessionID: string; text: string }[] = []
-  let transform: ((editor: unknown) => void) | undefined
+  const transforms: ((editor: unknown) => void)[] = []
   let tools = new Map<string, { execute: (input: unknown, call: unknown) => Promise<unknown> }>()
   let command: { execute: (input: unknown) => Promise<void> } | undefined
   let rpc: Record<string, (input: unknown, context: unknown) => Promise<unknown>> | undefined
@@ -28,9 +28,10 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
   let streamFailures = 0
   const reload = async () => {
     tools = new Map(NAMES.map(name => [name, { execute: async () => ({ content: `LOCAL ${name}`, output: {} }) }]))
-    transform?.({
-      get: (name: string) => ({ ...tools.get(name)! }),
+    for (const transform of transforms) transform({
+      get: (name: string) => tools.has(name) ? { ...tools.get(name)! } : undefined,
       update: (name: string, fn: (tool: unknown) => void) => fn(tools.get(name)),
+      add: (tool: { name: string; execute: (input: unknown, call: unknown) => Promise<unknown> }) => { tools.set(tool.name, tool) },
     })
   }
   const ctx = {
@@ -57,7 +58,7 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
       synthetic: async (input: { sessionID: string; text: string }) => { synthetic.push(input) },
     },
     tool: {
-      transform: async (callback: (editor: unknown) => void) => { transform = callback; await reload(); return { dispose: async () => {} } },
+      transform: async (callback: (editor: unknown) => void) => { transforms.push(callback); await reload(); return { dispose: async () => {} } },
       hook: async () => ({ dispose: async () => {} }),
       reload,
       list: async () => [...tools.keys()],

@@ -29,6 +29,17 @@ const model = await startToolModel([
   { name: "edit", arguments: { path: "pipeline-file", oldString: "before", newString: "after" } },
   { name: "patch", arguments: { patchText: "*** Begin Patch\n*** Add File: pipeline-patch\n+patched\n*** End Patch" } },
 ])
+// remote_subagent smoke: a parent model delegates to a remote subagent whose own
+// model (via a dedicated agent) reads the remote sentinel.
+const subModel = await startToolModel([{ name: "read", arguments: { path: "sentinel" } }])
+const parentModel = await startToolModel([{ name: "remote_subagent", arguments: {
+  host: remote.host, port: remote.port, user: remote.user, workdir: "/", agent: "remote-probe",
+  description: "Read the sentinel", prompt: "Read the file named sentinel and report its contents.",
+} }])
+// Native subagent from a CONNECTED session: the child inherits the parent's target.
+const delegateModel = await startToolModel([{ name: "subagent", arguments: {
+  agent: "remote-probe", description: "Read the sentinel", prompt: "Read the file named sentinel and report its contents.",
+} }])
 const child = spawn(process.env.OPENCODE_BIN ?? "opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
   cwd: tmp,
   env: { ...process.env, OPENCODE_DB: ":memory:", XDG_CONFIG_HOME: path.join(tmp, "config"),
@@ -37,7 +48,14 @@ const child = spawn(process.env.OPENCODE_BIN ?? "opencode", ["serve", "--hostnam
     RUNTIME_TEST_REPORT: report,
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       model: "runtime-test/test",
-      providers: { "runtime-test": { package: "@opencode/ai/providers/openai-compatible",
+      agents: { "remote-probe": { model: "runtime-sub/test", mode: "subagent", description: "Remote probe" } },
+      providers: {
+        "runtime-sub": { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: subModel.baseURL, apiKey: "test" },
+          models: { test: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } } } },
+        "runtime-delegate": { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: delegateModel.baseURL, apiKey: "test" },
+          models: { test: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } } } },
+        "runtime-parent": { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: parentModel.baseURL, apiKey: "test" },
+          models: { test: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } } } }, "runtime-test": { package: "@opencode/ai/providers/openai-compatible",
         settings: { baseURL: model.baseURL, apiKey: "test" },
         models: {
           test: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } },
@@ -180,6 +198,33 @@ try {
   assert.equal((await command(a, { action: "status" })).workdir, "/path with spaces")
   assert.match((await command(a, { action: "tool", args: { path: "quoted" } })).content, /QUOTED REMOTE/)
   await request(`/api/session/${a}/command`, { name: "remote", text: "disconnect" })
+  // remote_subagent from a LOCAL session: child session connects first, runs remotely, reports back.
+  const d = await create()
+  await request(`/api/session/${d}/model`, { model: { providerID: "runtime-parent", id: "test" } })
+  await request(`/api/session/${d}/prompt`, { text: "Delegate to a remote subagent." })
+  await request(`/api/experimental/session/${d}/wait`, {})
+  const delegated = JSON.stringify(parentModel.results)
+  assert.match(delegated, /Remote subagent session ses\w+ on .*\(read-only\) finished/, delegated)
+  assert.doesNotMatch(delegated, /could not connect|LOCAL ONLY/, delegated)
+  assert.match(JSON.stringify(subModel.results), /REMOTE ONLY/, JSON.stringify(subModel.results))
+  assert.doesNotMatch(JSON.stringify(subModel.results), /LOCAL ONLY/)
+  assert.equal((await command(d, { action: "status" })).phase, "local", "the caller stays local")
+  const e = await create()
+  assert.equal((await command(e, { action: "connect", target })).phase, "connected")
+  await request(`/api/session/${e}/model`, { model: { providerID: "runtime-delegate", id: "test" } })
+  await request(`/api/session/${e}/prompt`, { text: "Delegate to a native subagent." })
+  await request(`/api/experimental/session/${e}/wait`, {})
+  const spawned = JSON.stringify(delegateModel.results)
+  const kid = spawned.match(/ses_[A-Za-z0-9]+/)?.[0]
+  assert(kid && !/unavailable|disabled/.test(spawned), spawned)
+  await request(`/api/experimental/session/${kid}/wait`, {})
+  assert.match(JSON.stringify(subModel.results), /REMOTE ONLY/, JSON.stringify(subModel.results))
+  assert.equal((await command(kid, { action: "status" })).phase, "connected", "the child shares the parent's target")
+  assert.match((await command(kid, { action: "tool", args: { path: "sentinel" } })).content, /REMOTE ONLY/)
+  assert.equal((await command(e, { action: "disconnect" })).phase, "local")
+  assert.match((await command(kid, { action: "tool", args: { path: "sentinel" } })).error, /parent session .* disconnected.*blocked/)
+  console.log("PASS runtime real host: native subagent of a connected session inherits its remote target and is released with it")
+  console.log("PASS runtime real host: remote_subagent child session connects, runs remote tools and reports to a local parent")
   console.log("PASS runtime real host: validated model/tool pipeline (all seven remote tools and local delegation), RPC, session isolation, stale calls, failure isolation, disconnect, forks fail closed, shell-style connect arguments")
 } finally {
   const exit = child.exitCode === null ? once(child, "exit") : Promise.resolve()
@@ -187,5 +232,8 @@ try {
   await exit
   await remote.close()
   await model.close()
+  await subModel.close()
+  await parentModel.close()
+  await delegateModel.close()
   await fs.rm(tmp, { recursive: true, force: true })
 }

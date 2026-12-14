@@ -5,15 +5,19 @@ import { createHash, randomUUID } from "node:crypto"
 import { createRemoteBackend } from "./backend.js"
 import { loadConfig, isWithinActivateIn, redactSecrets, type RemoteConfig } from "./config.js"
 import { RuntimeRouter } from "./runtime-router.js"
-import { RemoteRuntime, RuntimeTargetSchema, type RuntimeConnectInput, type RuntimeSessionInput, type RuntimeStatus } from "./rpc.js"
+import { RemoteRuntime, RuntimeTargetSchema, type RuntimeConnectInput, type RuntimeReconnectInput, type RuntimeSessionInput,
+  type RuntimeStatus } from "./rpc.js"
 import { resolveSSHAuth } from "./ssh-auth.js"
-import { applyBlockedContext } from "./system-prompt.js"
+import { applyBlockedContext, remoteDelegation } from "./system-prompt.js"
+import { createRemoteTools, finalAssistantText, READ_ONLY_RULES, REMOTE_CONNECT, REMOTE_DISCONNECT, REMOTE_SUBAGENT,
+  targetOf, type SubagentInput, type ToolCall, type ToolTarget } from "./remote-tools.js"
 import type { PluginContext } from "./v2-bridge.js"
 import { parseCommandArguments, splitArguments } from "./target-arguments.js"
 
 const REMOTE_HELP = [
   "Usage: /remote connect [user@]host [--workdir PATH] [--user USER] [--port PORT] [--agent-socket PATH | --key PATH]",
-  "         [--platform auto|posix|windows] [--shell SHELL] | status | disconnect",
+  "         [--platform auto|posix|windows] [--shell SHELL] | reconnect [FLAGS] | status | disconnect",
+  "reconnect reuses this session's last target (kept across restarts, forks and moves); flags override parts of it.",
   "Unset values come from the plugin options; otherwise the user is the local OS user, the port 22 and the workdir the",
   "remote login home. Flags accept --flag VALUE or --flag=VALUE. Relative --key/--agent-socket paths resolve against",
   "the session directory. Quote paths containing spaces. Ports require --port; IPv6 may be bare or bracketed.",
@@ -21,12 +25,39 @@ const REMOTE_HELP = [
 ].join("\n")
 
 type Backend = Awaited<ReturnType<typeof createRemoteBackend>>
+/**
+ * One SSH backend shared by a session and the subagent children that inherit
+ * its target. Each session holds its own handle; the backend closes when the
+ * last handle is closed, so a parent disconnect never closes a connection a
+ * child still holds (and vice versa).
+ */
+interface Shared { backend: Backend; refs: number }
+type Handle = Backend & { readonly shared: Shared }
+function handle(shared: Shared): Handle {
+  shared.refs++
+  let closed = false
+  return { ...shared.backend, shared, close: async () => {
+    if (closed) return
+    closed = true
+    if (--shared.refs === 0) await shared.backend.close()
+  } }
+}
+/** First handle of a newly opened backend. */
+function share(backend: Backend): Handle { return handle({ backend, refs: 0 }) }
+/** Another handle on a live backend; refuses one that was already closed. */
+function acquire(shared: Shared): Handle {
+  if (shared.refs <= 0) throw new Error("The remote connection was already closed")
+  return handle(shared)
+}
 type Json = Parameters<PluginContext["storage"]["set"]>[1]
 const NAMES = ["shell", "glob", "grep", "read", "write", "edit", "patch"]
 /** Fail-closed marker; its value is non-secret target metadata (never passwords or key paths). */
 const MARKER = "runtime/session/"
 /** The user explicitly chose local tools for a session that inherited a remote lineage. */
 const LOCAL = "runtime/local/"
+/** Read-only debug session (remote_subagent readOnly, or a child of one): file edits are refused. */
+const READONLY = "runtime/readonly/"
+const EDITORS = ["write", "edit", "patch"]
 const LEGACY_KEYS = ["ssh", "sshCommand", "ssh-command", "host"]
 /** Auth selectors: a target that chooses one must not inherit another from plugin options. */
 const AUTH_KEYS = ["key", "identityFile", "identity", "keyFile", "key-file", "identity-file",
@@ -102,7 +133,13 @@ export function mergeTarget(options: Record<string, unknown>, target: Record<str
   return merged
 }
 
-export async function setupRuntime(ctx: PluginContext) {
+/** Test seams; production always opens a real SSH backend. */
+export interface RuntimeDependencies {
+  openBackend?: (ctx: PluginContext, config: RemoteConfig) => Promise<Backend>
+}
+
+export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDependencies = {}) {
+  const openBackend = dependencies.openBackend ?? createRemoteBackend
   const options = ctx.options as Record<string, unknown>
   // Configuration problems must not stop routing: restored remote sessions still
   // need to be blocked. Connect reports the problem instead.
@@ -116,13 +153,24 @@ export async function setupRuntime(ctx: PluginContext) {
   if (configError) console.error(`[remote-code] ${configError}`)
 
   const metas = new Map<string, TargetMeta>()
-  const router = new RuntimeRouter<Backend>(async (sessionID, remote, meta) => {
+  const router = new RuntimeRouter<Handle>(async (sessionID, remote, meta) => {
     if (remote) {
       const parsed = parseMeta(meta)
       if (parsed) metas.set(sessionID, parsed)
       await ctx.storage.set(MARKER + sessionID, (parsed ?? metas.get(sessionID) ?? true) as Json)
     } else await ctx.storage.remove(MARKER + sessionID)
   })
+  /**
+   * Subagent inheritance: children attached to a parent's shared backend.
+   * A parent disconnect is refused while one of them has tool calls (or a
+   * remote_subagent run) in flight; otherwise they are released with the
+   * parent: blocked, marker kept, never local.
+   */
+  const children = new Map<string, Set<string>>()
+  const parents = new Map<string, string>()
+  /** Children whose remote_subagent call is still running. */
+  const spawned = new Set<string>()
+  const readOnly = new Set<string>()
   let after: string | undefined
   do {
     const page = await ctx.storage.scan({ prefix: MARKER, ...(after ? { after } : {}) })
@@ -134,17 +182,87 @@ export async function setupRuntime(ctx: PluginContext) {
     }
     after = page.next
   } while (after)
+  after = undefined
+  do {
+    const page = await ctx.storage.scan({ prefix: READONLY, ...(after ? { after } : {}) })
+    for (const entry of page.entries) readOnly.add(entry.key.slice(READONLY.length))
+    after = page.next
+  } while (after)
+
+  const reload = () => ctx.tool.reload().catch(() => {})
+  function adopt(parentID: string, childID: string) {
+    parents.set(childID, parentID)
+    let set = children.get(parentID)
+    if (!set) children.set(parentID, set = new Set())
+    set.add(childID)
+  }
+  function orphan(childID: string) {
+    const parentID = parents.get(childID)
+    if (!parentID) return
+    parents.delete(childID)
+    children.get(parentID)?.delete(childID)
+    if (!children.get(parentID)?.size) children.delete(parentID)
+  }
+  async function markReadOnly(id: string, updatePermissions: boolean) {
+    readOnly.add(id)
+    await ctx.storage.set(READONLY + id, true).catch(() => {})
+    if (!updatePermissions) return
+    // Host-side rules too, so shell asks; appended because rules are last-match-wins.
+    const value = await ctx.session.get({ sessionID: id as never }).catch(() => undefined) as
+      { permissions?: { action: string; resource: string; effect: "allow" | "deny" | "ask" }[] } | undefined
+    await ctx.session.update({ sessionID: id as never, permissions: [...(value?.permissions ?? []), ...READ_ONLY_RULES] })
+      .catch(error => console.error(`[remote-code] could not apply read-only rules to ${id}: ${(error as Error).message}`))
+  }
+  async function clearReadOnly(id: string) {
+    if (!readOnly.delete(id)) return
+    await ctx.storage.remove(READONLY + id).catch(() => {})
+  }
+  /** Release inherited children of a session that lost its target. Returns true when anything changed. */
+  async function releaseChildren(parentID: string, origin: string): Promise<boolean> {
+    let changed = false
+    for (const child of [...(children.get(parentID) ?? [])]) {
+      orphan(child)
+      if (!await router.release(child, blockedReason(origin, metas.get(child)))) continue
+      changed = true
+      await notify(child, `Remote Code: ${origin}; this subagent session's shell and file tools are blocked (never local) ` +
+        "until it reconnects with /remote reconnect or runs /remote disconnect.")
+    }
+    return changed
+  }
+  function busyChildren(parentID: string) {
+    return [...(children.get(parentID) ?? [])].filter(child => router.running(child) || spawned.has(child))
+  }
 
   /**
    * Fail closed for sessions that inherit a remote lineage: forks and child
    * sessions of a remote session, and sessions whose marker another instance
    * wrote (moved sessions). Checked once per session, before tools or prompts.
+   * Children of a CONNECTED parent (native subagents) share its backend instead.
    */
   const lineage = new Map<string, Promise<void>>()
   async function inherit(id: string, origin: string, meta?: TargetMeta) {
     if (!router.block(id, blockedReason(origin, meta))) return
     if (meta) metas.set(id, meta)
     await ctx.storage.set(MARKER + id, (meta ?? true) as Json)
+  }
+  /** Route a child session to its connected parent's existing backend. */
+  async function attach(id: string, parentID: string): Promise<boolean> {
+    const parent = router.connection(parentID)
+    if (!parent || router.status(parentID) !== "connected") return false
+    const meta = metas.get(parentID) ?? { host: parent.host, port: parent.port, user: parent.user, workdir: parent.workdir }
+    try {
+      await router.connect(id, async () => acquire(parent.shared), meta)
+    } catch (error) {
+      // The parent closed concurrently: stay blocked (never local).
+      if (router.status(id) !== "local") router.restore(id, blockedReason(`child of remote session ${parentID}: ${(error as Error).message}`, meta))
+      else await inherit(id, `child of remote session ${parentID}`, meta)
+      return false
+    }
+    adopt(parentID, id)
+    lineage.set(id, Promise.resolve())
+    if (readOnly.has(parentID)) await markReadOnly(id, true)
+    void reload()
+    return true
   }
   async function inspect(id: string, seen: Set<string>) {
     if (await ctx.storage.get(LOCAL + id) !== undefined) return
@@ -161,6 +279,9 @@ export async function setupRuntime(ctx: PluginContext) {
       if (!source || seen.has(source)) continue
       await guard(source, new Set([...seen, id])).catch(() => {})
       if (router.status(source) === "local") continue
+      // Forks copy a transcript and stay blocked; subagent children share the live target.
+      if (source !== forked && await attach(id, source)) return
+      if (router.status(id) !== "local") return
       await inherit(id, `${source === forked ? "forked from" : "child of"} remote session ${source}`, metas.get(source))
       return
     }
@@ -200,8 +321,15 @@ export async function setupRuntime(ctx: PluginContext) {
           if (name !== "shell") delete tool.output
           tool.execute = async (input, call) => {
             // Forks/children of remote sessions must never start out local.
+            const before = snapshot.get(call.sessionID)
             await guard(call.sessionID)
-            return router.route(snapshot, call.sessionID,
+            if (readOnly.has(call.sessionID) && EDITORS.includes(name)) {
+              throw new Error(`This is a read-only remote debug session; ${name} is not allowed. Report the change instead.`)
+            }
+            // A child attached to its parent's target during this very call never
+            // ran locally: route it with the current state instead of failing stale.
+            const current = before === undefined && parents.has(call.sessionID) ? router.snapshot() : snapshot
+            return router.route(current, call.sessionID,
               async () => {
                 const result = await original.execute(input, call)
                 if (name === "shell") return result
@@ -247,14 +375,19 @@ export async function setupRuntime(ctx: PluginContext) {
           // Keep native input contracts/decoding; only execution and descriptions change.
           if (event.tools[tool.name]) event.tools[tool.name].description = tool.description
         }
-      } else blockedContext(event.sessionID, event)
-      // A child session has its own target; do not let delegation silently run locally.
-      delete event.tools.subagent
+        event.system.push({ type: "text", text: remoteDelegation(describeTarget({ host: backend.host, port: backend.port, user: backend.user })) })
+      } else {
+        blockedContext(event.sessionID, event)
+        // Children of a blocked session would have no target to inherit.
+        delete event.tools.subagent
+      }
     }))
     registrations.push(await ctx.tool.hook("execute.before", event => {
-      if (event.tool === "subagent" && router.status(event.sessionID) !== "local") {
-        throw new Error("Subagents require a separate explicit remote connection; delegation from remote sessions is disabled")
-      }
+      if (event.tool !== "subagent") return
+      const phase = router.status(event.sessionID)
+      // Connected sessions delegate: children inherit (share) the same target.
+      if (phase === "local" || (phase === "connected" && router.connection(event.sessionID))) return
+      throw new Error(`Subagents are unavailable while the remote target is ${phase}; reconnect first (children would have no target)`)
     }))
     for (const name of ["generate", "compaction"] as const) {
       registrations.push(await ctx.session.hook(name, async event => {
@@ -282,12 +415,9 @@ export async function setupRuntime(ctx: PluginContext) {
         workdir: backend.workdir, platform: backend.platform, host: backend.host, port: backend.port, user: backend.user,
       } : {}) }
     }
-    /** Everything that can fail on input or environment, before any session state changes. */
-    async function prepare(id: string, target: Record<string, unknown>): Promise<RemoteConfig> {
+    /** Input and environment checks that do not depend on a session. */
+    async function resolve(target: Record<string, unknown>): Promise<RemoteConfig> {
       if (configError) throw new Error(configError)
-      if (router.busy(id) || ["connecting", "connected"].includes(router.status(id))) {
-        throw new Error("Disconnect before selecting another target")
-      }
       // Refresh before checking: builtin registration can complete after setup.
       await ctx.tool.reload()
       await ctx.tool.list()
@@ -297,67 +427,234 @@ export async function setupRuntime(ctx: PluginContext) {
       if (config.activateIn.length > 0 && !isWithinActivateIn(config.activateIn, ctx.location.directory)) throw new Error("Location is outside activateIn")
       // Auth preflight: a missing key or agent socket must not lock the session.
       resolveSSHAuth(config)
-      config.logTag = `session=${id}`
-      config.mirrorRoot = path.join(config.mirrorRoot, "runtime", createHash("sha256").update(id).digest("hex"), randomUUID())
       return config
+    }
+    function assertSelectable(id: string) {
+      if (router.busy(id) || ["connecting", "connected"].includes(router.status(id))) {
+        throw new Error("Disconnect before selecting another target")
+      }
+    }
+    /** Session-specific configuration: log tag and an isolated mirror. */
+    function forSession(id: string, config: RemoteConfig): RemoteConfig {
+      return { ...config, logTag: `session=${id}`,
+        mirrorRoot: path.join(config.mirrorRoot, "runtime", createHash("sha256").update(id).digest("hex"), randomUUID()) }
+    }
+    function metaOf(config: RemoteConfig): TargetMeta {
+      return { host: config.host, port: config.port, user: config.user,
+        ...(config.workdir ? { workdir: config.workdir } : {}),
+        ...(config.platform !== "auto" ? { platform: config.platform } : {}), ...(config.shell ? { shell: config.shell } : {}) }
+    }
+    /** Open a new backend for a session; the mirror is removed with it. */
+    function opener(config: RemoteConfig) {
+      return async () => {
+        const removeMirror = () => fs.rm(config.mirrorRoot, { recursive: true, force: true }).catch(() => {})
+        try {
+          const backend = await openBackend(ctx, config)
+          return share({ ...backend, close: async () => {
+            try { await backend.close() } finally { await removeMirror() }
+          } })
+        } catch (error) {
+          await removeMirror()
+          throw error
+        }
+      }
+    }
+    function connectedText(meta: TargetMeta, result: RuntimeStatus) {
+      return `Remote Code: connected to ${describeTarget({ ...meta, ...(result.user ? { user: result.user } : {}) })}` +
+        `${result.workdir ? ` (workdir ${result.workdir}, ${result.platform})` : ""}. From here on shell, glob, grep, read, write, ` +
+        "edit and patch run on that remote host. `!` shell commands, @file attachments, skills, worktree and VCS views stay local."
+    }
+    async function connectTarget(id: string, target: Record<string, unknown>) {
+      let config: RemoteConfig
+      try {
+        assertSelectable(id)
+        config = forSession(id, await resolve(target))
+      } catch (error) { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) }
+      const meta = metaOf(config)
+      try {
+        await router.connect(id, opener(config), meta)
+      } catch (error) {
+        const message = redactSecrets((error as Error).message, config)
+        if (router.status(id) === "failed") {
+          await notify(id, `Remote Code: connecting to ${describeTarget(meta)} failed: ${message}\n` +
+            "Shell and file tools are blocked for this session until it reconnects or runs /remote disconnect.")
+        }
+        throw new Error(message)
+      } finally { await ctx.tool.reload() }
+      lineage.set(id, Promise.resolve())
+      const result = status(id)
+      await notify(id, connectedText(meta, result))
+      return result
+    }
+    async function disconnectSession(id: string) {
+      const meta = metas.get(id)
+      const wasRemote = router.status(id) !== "local"
+      const busy = busyChildren(id)
+      if (busy.length) {
+        throw new Error(`Subagent session${busy.length > 1 ? "s" : ""} ${busy.join(", ")} still use${busy.length > 1 ? "" : "s"} this remote ` +
+          "target; wait for or stop them before disconnecting")
+      }
+      let changed = true
+      try { changed = await router.disconnect(id) }
+      finally { if (changed) await ctx.tool.reload() }
+      orphan(id)
+      if (await releaseChildren(id, `parent session ${id} disconnected`)) await ctx.tool.reload()
+      // An explicit disconnect also overrides an inherited remote lineage.
+      lineage.set(id, Promise.resolve())
+      await ctx.storage.set(LOCAL + id, true).catch(() => {})
+      await clearReadOnly(id)
+      metas.delete(id)
+      if (wasRemote) {
+        await notify(id, `Remote Code: disconnected${meta ? ` from ${describeTarget(meta)}` : ""}. From here on shell and file tools ` +
+          `run LOCALLY in ${ctx.location.directory}; earlier remote paths and results do not describe this machine.`)
+      }
+      return status(id)
+    }
+    /** Reconnect to the persisted non-secret target; `overrides` may add auth or change fields. */
+    async function reconnect(id: string, overrides: Record<string, unknown> = {}) {
+      await guard(id).catch(() => {}) // loads a marker another instance wrote
+      const meta = metas.get(id)
+      if (!meta) throw new Error("No stored target for this session; use /remote connect [user@]host")
+      if (router.status(id) === "connected") throw new Error(`Already connected to ${describeTarget(meta)}`)
+      return connectTarget(id, { ...meta, ...overrides })
     }
     const api = {
       status: async (input: RuntimeSessionInput) => status(await session(input)),
-      connect: async (input: RuntimeConnectInput) => {
-        const id = await session(input)
-        const target = input.target as Record<string, unknown>
-        let config: RemoteConfig
-        try { config = await prepare(id, target) }
-        catch (error) { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) }
-        const meta: TargetMeta = { host: config.host, port: config.port, user: config.user,
-          ...(config.workdir ? { workdir: config.workdir } : {}),
-          ...(config.platform !== "auto" ? { platform: config.platform } : {}), ...(config.shell ? { shell: config.shell } : {}) }
-        try {
-          await router.connect(id, async () => {
-            const removeMirror = () => fs.rm(config.mirrorRoot, { recursive: true, force: true }).catch(() => {})
-            try {
-              const backend = await createRemoteBackend(ctx, config)
-              return { ...backend, close: async () => {
-                try { await backend.close() } finally { await removeMirror() }
-              } }
-            } catch (error) {
-              await removeMirror()
-              throw error
-            }
-          }, meta)
-        } catch (error) {
-          const message = redactSecrets((error as Error).message, config)
-          if (router.status(id) === "failed") {
-            await notify(id, `Remote Code: connecting to ${describeTarget(meta)} failed: ${message}\n` +
-              "Shell and file tools are blocked for this session until it reconnects or runs /remote disconnect.")
-          }
-          throw new Error(message)
-        } finally { await ctx.tool.reload() }
-        lineage.set(id, Promise.resolve())
-        const result = status(id)
-        await notify(id, `Remote Code: connected to ${describeTarget({ ...meta, ...(result.user ? { user: result.user } : {}) })}` +
-          `${result.workdir ? ` (workdir ${result.workdir}, ${result.platform})` : ""}. From here on shell, glob, grep, read, write, ` +
-          "edit and patch run on that remote host. `!` shell commands, @file attachments, skills, worktree and VCS views stay local.")
-        return result
-      },
-      disconnect: async (input: RuntimeSessionInput) => {
-        const id = await session(input)
-        const meta = metas.get(id)
-        const wasRemote = router.status(id) !== "local"
-        let changed = true
-        try { changed = await router.disconnect(id) }
-        finally { if (changed) await ctx.tool.reload() }
-        // An explicit disconnect also overrides an inherited remote lineage.
-        lineage.set(id, Promise.resolve())
-        await ctx.storage.set(LOCAL + id, true).catch(() => {})
-        metas.delete(id)
-        if (wasRemote) {
-          await notify(id, `Remote Code: disconnected${meta ? ` from ${describeTarget(meta)}` : ""}. From here on shell and file tools ` +
-            `run LOCALLY in ${ctx.location.directory}; earlier remote paths and results do not describe this machine.`)
-        }
-        return status(id)
-      },
+      connect: async (input: RuntimeConnectInput) => connectTarget(await session(input), input.target as Record<string, unknown>),
+      disconnect: async (input: RuntimeSessionInput) => disconnectSession(await session(input)),
+      reconnect: async (input: RuntimeReconnectInput) =>
+        reconnect(await session(input), (input.target ?? {}) as Record<string, unknown>),
     }
+
+    // ---- LLM-callable tools ------------------------------------------------
+    const resourceOf = (meta: TargetMeta) => `${describeTarget(meta)}:${meta.workdir ?? "~"}`
+    async function assertPermission(call: ToolCall, action: string, meta: TargetMeta, metadata: Record<string, unknown>, save = true) {
+      await ctx.permission.assert({
+        sessionID: call.sessionID as never, ...(call.agent ? { agent: call.agent as never } : {}), action,
+        resources: [resourceOf(meta)], ...(save ? { save: [describeTarget(meta)] } : {}),
+        metadata: { target: resourceOf(meta), ...metadata },
+        source: { type: "tool", messageID: call.messageID, id: call.id },
+      })
+    }
+    function statusText(id: string) {
+      const result = status(id)
+      const reason = router.reason(id)
+      const target = result.host ? `${describeTarget({ host: result.host, port: result.port!, user: result.user! })}` : undefined
+      if (result.phase === "local") return "This session's shell and file tools run LOCALLY."
+      if (result.phase === "connected") {
+        return `This session's shell and file tools run on ${target} (workdir ${result.workdir}, ${result.platform})` +
+          `${parents.has(id) ? `, shared with parent session ${parents.get(id)}` : ""}${readOnly.has(id) ? "; read-only debug session" : ""}.`
+      }
+      return `Remote target is ${result.phase}${reason ? ` (${reason})` : ""}. Shell and file tools are blocked.`
+    }
+    async function runSubagent(input: SubagentInput, call: ToolCall) {
+      if (call.signal?.aborted) throw new Error("remote_subagent was cancelled before it started")
+      const parentReadOnly = readOnly.has(call.sessionID)
+      const wantReadOnly = input.readOnly !== false || parentReadOnly
+      const overrides = targetOf(input as ToolTarget)
+      // Without a host (or any other target field) the child shares the caller's own connection.
+      const parent = router.status(call.sessionID) === "connected" ? router.connection(call.sessionID) : undefined
+      let pending: RemoteConfig | undefined
+      let meta: TargetMeta
+      if (input.host === undefined && !parent) {
+        throw new Error("remote_subagent needs a host unless the calling session is connected to a remote target")
+      }
+      if (input.host === undefined && Object.keys(overrides).length === 0) {
+        meta = { ...(metas.get(call.sessionID) ?? { host: parent!.host, port: parent!.port, user: parent!.user }), workdir: parent!.workdir }
+      } else {
+        // Same host with other fields (e.g. another workdir) still needs its own connection.
+        const target = input.host === undefined
+          ? { ...(metas.get(call.sessionID) ?? { host: parent!.host, port: parent!.port, user: parent!.user }), ...overrides }
+          : overrides
+        pending = await resolve(target)
+          .catch(error => { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) })
+        meta = metaOf(pending)
+      }
+      await assertPermission(call, REMOTE_SUBAGENT, meta, {
+        description: input.description, prompt: input.prompt, readOnly: wantReadOnly, ...(input.agent ? { agent: input.agent } : {}),
+      })
+      const child = await ctx.session.create({
+        parentID: call.sessionID,
+        title: `${input.description} (${describeTarget(meta)})`,
+        ...(input.agent ? { agent: input.agent } : {}),
+        ...(wantReadOnly ? { permissions: [...READ_ONLY_RULES] } : {}),
+        metadata: { remoteCode: { target: { ...meta }, readOnly: wantReadOnly } } as never,
+      })
+      const id = child.id as string
+      spawned.add(id)
+      if (wantReadOnly) await markReadOnly(id, false)
+      const open = pending ? opener(forSession(id, pending)) : async () => acquire(parent!.shared)
+      let connected = false
+      const interrupt = () => { void ctx.session.interrupt({ sessionID: id as never }).catch(() => {}) }
+      try {
+        try {
+          await router.connect(id, open, meta)
+          connected = true
+          if (!pending) adopt(call.sessionID, id)
+        } catch (error) {
+          throw new Error(`remote_subagent could not connect to ${describeTarget(meta)}; the subagent was not started: ` +
+            redactSecrets((error as Error).message, pending ?? overrides))
+        } finally { await reload() }
+        lineage.set(id, Promise.resolve())
+        if (call.signal?.aborted) throw new Error("remote_subagent was cancelled before the subagent started")
+        call.signal?.addEventListener("abort", interrupt, { once: true })
+        await ctx.session.prompt({ sessionID: id as never, text: input.prompt })
+        await ctx.session.wait({ sessionID: id as never })
+        const report = finalAssistantText(await ctx.session.context({ sessionID: id as never }).catch(() => []))
+        if (call.signal?.aborted) {
+          throw new Error(`remote_subagent was interrupted (session ${id})${report ? `; last report:\n${report}` : ""}`)
+        }
+        const result = status(id)
+        const where = `${describeTarget(meta)}${result.workdir ? `:${result.workdir}` : ""}`
+        return {
+          content: `Remote subagent session ${id} on ${where}${wantReadOnly ? " (read-only)" : ""} finished.\n\n` +
+            (report ?? "(The subagent produced no final text report.)"),
+          metadata: { sessionID: id, target: where, readOnly: wantReadOnly },
+        }
+      } finally {
+        call.signal?.removeEventListener("abort", interrupt)
+        spawned.delete(id)
+        orphan(id)
+        if (connected) {
+          // Keep the marker: the finished child can be reopened with /remote reconnect, never locally.
+          if (await router.release(id, blockedReason(`remote_subagent run finished`, meta))) await reload()
+        } else {
+          await router.forget(id).catch(() => {})
+          await clearReadOnly(id)
+          await ctx.session.remove({ sessionID: id as never }).catch(() => {})
+          await reload()
+        }
+      }
+    }
+    const tools = createRemoteTools({
+      subagent: runSubagent,
+      connect: async (input, call) => {
+        if (readOnly.has(call.sessionID)) throw new Error("A read-only remote debug session cannot change its target")
+        const id = await session({ sessionID: call.sessionID })
+        assertSelectable(id)
+        const target = targetOf(input)
+        const config = await resolve(target)
+          .catch(error => { throw new Error(redactSecrets((error as Error).message, mergeTarget(options, target, ctx.location.directory))) })
+        await assertPermission(call, REMOTE_CONNECT, metaOf(config), {})
+        await connectTarget(id, target)
+        return { content: statusText(id) + " The change applies from your next step; do not retry calls from this step.",
+          metadata: { ...status(id) } }
+      },
+      disconnect: async call => {
+        if (readOnly.has(call.sessionID)) throw new Error("A read-only remote debug session cannot change its target")
+        const id = await session({ sessionID: call.sessionID })
+        if (router.status(id) === "local") return { content: statusText(id) }
+        const meta = metas.get(id) ?? { host: "unknown", port: 22, user: "unknown" }
+        await assertPermission(call, REMOTE_DISCONNECT, meta, {}, false)
+        await disconnectSession(id)
+        return { content: statusText(id) + " The change applies from your next step.", metadata: { ...status(id) } }
+      },
+      status: async call => ({ content: statusText(call.sessionID), metadata: { ...status(call.sessionID) } }),
+    })
+    registrations.push(await ctx.tool.transform(editor => {
+      for (const tool of tools) editor.add(tool as never)
+    }))
+
     const failure = (error: unknown, input: unknown) => redactSecrets((error as Error).message,
       (input as { target?: Record<string, unknown> })?.target ?? null)
     registrations.push(await ctx.rpc.register(RemoteRuntime, {
@@ -373,14 +670,20 @@ export async function setupRuntime(ctx: PluginContext) {
         try { return await api.disconnect(input as RuntimeSessionInput) }
         catch (error) { return context.error("operation_failed", failure(error, input), {}) }
       },
+      reconnect: async (input, context) => {
+        try { return await api.reconnect(input as RuntimeReconnectInput) }
+        catch (error) { return context.error("operation_failed", failure(error, input), {}) }
+      },
     }))
     registrations.push(await ctx.command.transform(editor => {
       editor.add({
-        name: "remote", description: "Remote target: connect [user@]host [--workdir PATH] [--port PORT] [--agent-socket PATH | --key PATH] | status | disconnect",
+        name: "remote", description: "Remote target: connect [user@]host [--workdir PATH] [--port PORT] [--agent-socket PATH | --key PATH] | reconnect | status | disconnect",
         async execute({ sessionID, prompt }) {
           const text = prompt.text.trim()
           const action = text.split(/\s+/, 1)[0]
           const rest = text.slice(action.length).trim()
+          // Sent by remote-opencode to load the plugin; writes nothing to the transcript.
+          if (action === "wake") return
           if (["--help", "-h", "help"].includes(action) || ["--help", "-h"].includes(rest)) {
             await ctx.session.synthetic({ sessionID, text: REMOTE_HELP, resume: false })
             return
@@ -397,6 +700,16 @@ export async function setupRuntime(ctx: PluginContext) {
             if ("password" in target) throw new Error("Pass passwords through the runtime RPC, not slash-command text")
             // connect/disconnect post their own transition markers.
             await api.connect({ sessionID, target })
+            return
+          }
+          if (action === "reconnect") {
+            await guard(sessionID).catch(() => {})
+            const meta = metas.get(sessionID)
+            if (!meta) throw new Error("No stored target for this session; use /remote connect [user@]host")
+            // Flags only: the host comes from the stored target.
+            const parsed = rest ? parseCommandArguments([bracket(meta.host), ...splitArguments(rest)]) : undefined
+            const overrides = Object.fromEntries(Object.entries(parsed ?? {}).filter(([key, value]) => key !== "host" && value !== undefined))
+            await api.reconnect({ sessionID, target: overrides })
             return
           }
           if (action !== "status" && action !== "disconnect") throw new Error(REMOTE_HELP)
@@ -419,8 +732,12 @@ export async function setupRuntime(ctx: PluginContext) {
       if (event.type === "session.deleted") {
         lineage.delete(id)
         metas.delete(id)
+        orphan(id)
+        spawned.delete(id)
         await ctx.storage.remove(LOCAL + id).catch(() => {})
-        if (await router.forget(id)) await ctx.tool.reload()
+        await clearReadOnly(id)
+        const released = await releaseChildren(id, `parent session ${id} was deleted`)
+        if (await router.forget(id) || released) await ctx.tool.reload()
       } else if (event.type === "session.forked") {
         const parentID = String(event.data.parentID ?? "")
         lineage.delete(id)
@@ -433,7 +750,9 @@ export async function setupRuntime(ctx: PluginContext) {
         if (typeof location?.directory !== "string" || samePath(location.directory, ctx.location.directory)) return
         // Close here but keep the marker: the destination must reconnect, never run locally.
         const meta = metas.get(id)
-        if (await router.release(id, blockedReason(`session moved to ${location.directory}`, meta))) await ctx.tool.reload()
+        orphan(id)
+        const released = await releaseChildren(id, `parent session ${id} moved to ${location.directory}`)
+        if (await router.release(id, blockedReason(`session moved to ${location.directory}`, meta)) || released) await ctx.tool.reload()
       }
     }
     eventTask = (async () => {

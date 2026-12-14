@@ -35,6 +35,8 @@ export class RuntimeRouter<T extends RuntimeConnection> {
   connection(id: string): T | undefined { return this.entries.get(id)?.connection }
   /** A target change is in flight for this session. */
   busy(id: string): boolean { return this.pending.has(id) }
+  /** Tool calls are executing for this session right now. */
+  running(id: string): boolean { return (this.active.get(id) ?? 0) > 0 }
   snapshot() { return new Map(this.entries) }
 
   private assertIdle(id: string) {
