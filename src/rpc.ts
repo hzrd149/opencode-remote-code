@@ -1,4 +1,4 @@
-import { Rpc } from "@opencode/plugin/rpc"
+import { Rpc } from "@opencode/schema/rpc"
 
 const session = { type: "string", minLength: 1 } as const
 const sessionInput = { type: "object", properties: { sessionID: session }, required: ["sessionID"], additionalProperties: false } as const
