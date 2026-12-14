@@ -1,7 +1,5 @@
 import path from "node:path"
-import fs from "node:fs/promises"
 import { setTimeout as delay } from "node:timers/promises"
-import { createHash, randomUUID } from "node:crypto"
 import { createRemoteBackend } from "./backend.js"
 import { loadConfig, isWithinActivateIn, redactSecrets, type RemoteConfig } from "./config.js"
 import { RuntimeRouter } from "./runtime-router.js"
@@ -61,7 +59,7 @@ const EDITORS = ["write", "edit", "patch"]
 const LEGACY_KEYS = ["ssh", "sshCommand", "ssh-command", "host"]
 /** Auth selectors: a target that chooses one must not inherit another from plugin options. */
 const AUTH_KEYS = ["key", "identityFile", "identity", "keyFile", "key-file", "identity-file",
-  "password", "agentSocket", "agent-socket"]
+  "password", "agentSocket", "agent-socket", "passphrase", "keyPassphrase", "key-passphrase"]
 
 /** Non-secret target description persisted with the marker for one-step reconnect. */
 export interface TargetMeta {
@@ -434,30 +432,19 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         throw new Error("Disconnect before selecting another target")
       }
     }
-    /** Session-specific configuration: log tag and an isolated mirror. */
+    /** Session-specific configuration: log tag. */
     function forSession(id: string, config: RemoteConfig): RemoteConfig {
-      return { ...config, logTag: `session=${id}`,
-        mirrorRoot: path.join(config.mirrorRoot, "runtime", createHash("sha256").update(id).digest("hex"), randomUUID()) }
+      return { ...config, logTag: `session=${id}` }
     }
     function metaOf(config: RemoteConfig): TargetMeta {
-      return { host: config.host, port: config.port, user: config.user,
+      // Persist the ssh-config alias so /remote reconnect keeps its ProxyJump and settings.
+      return { host: config.hostAlias ?? config.host, port: config.port, user: config.user,
         ...(config.workdir ? { workdir: config.workdir } : {}),
         ...(config.platform !== "auto" ? { platform: config.platform } : {}), ...(config.shell ? { shell: config.shell } : {}) }
     }
-    /** Open a new backend for a session; the mirror is removed with it. */
+    /** Open a new backend for a session. */
     function opener(config: RemoteConfig) {
-      return async () => {
-        const removeMirror = () => fs.rm(config.mirrorRoot, { recursive: true, force: true }).catch(() => {})
-        try {
-          const backend = await openBackend(ctx, config)
-          return share({ ...backend, close: async () => {
-            try { await backend.close() } finally { await removeMirror() }
-          } })
-        } catch (error) {
-          await removeMirror()
-          throw error
-        }
-      }
+      return async () => share(await openBackend(ctx, config))
     }
     function connectedText(meta: TargetMeta, result: RuntimeStatus) {
       return `Remote Code: connected to ${describeTarget({ ...meta, ...(result.user ? { user: result.user } : {}) })}` +
