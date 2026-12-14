@@ -17,8 +17,9 @@
  */
 import type { RemotePathOps } from "../platform/path.js"
 import type { RemoteFs } from "./fs.js"
-import { matchGlob } from "./glob.js"
-import { WALK_DEFAULTS, walk, type WalkLimits } from "./walk.js"
+import { assertValidGlob, matchGlob } from "./glob.js"
+import { RegexMatcher } from "./search-matcher.js"
+import { WALK_DEFAULTS, walk, type WalkLimits, type WalkResult } from "./walk.js"
 
 export interface SearchOptions {
   /** Absolute canonical directory to search. */
@@ -35,8 +36,14 @@ export interface SearchOptions {
   maxBytes?: number
   /** Files larger than this are skipped entirely, default 2 MiB. */
   maxFileSize?: number
-  /** Default 20_000 ms. */
+  /** Default 45_000 ms. */
   maxMillis?: number
+  /**
+   * Hard cap on regex matching for one file, default 5000 ms. Matching runs in
+   * a worker thread, which is terminated when this passes; the search then
+   * fails with {@link RegexTimeoutError}.
+   */
+  regexTimeoutMillis?: number
   walkLimits?: WalkLimits
 }
 
@@ -71,6 +78,13 @@ export interface SearchResult {
   skippedBinary: number
   /** Skipped because `size > maxFileSize`. */
   skippedLarge: number
+  /** FIFOs, sockets and devices skipped by the walk (never opened). */
+  skippedSpecial: number
+  /**
+   * Lines longer than {@link MAX_SCAN_LINE_CHARS} characters that were only
+   * matched on their first {@link MAX_SCAN_LINE_CHARS} characters.
+   */
+  longLines: number
 }
 
 export const SEARCH_DEFAULTS = {
@@ -80,7 +94,25 @@ export const SEARCH_DEFAULTS = {
   // 45 s (not 20 s): over SFTP each directory costs a round trip, and a linked
   // (tunnelled) remote takes 0.3–0.8 s per round trip.
   maxMillis: 45_000,
+  regexTimeoutMillis: 5_000,
 } as const
+
+/**
+ * Longest line prefix handed to the regex engine. Longer lines (minified
+ * bundles, single-line JSON) are matched on this prefix only and counted in
+ * `SearchResult.longLines`, which bounds per-line matching cost.
+ */
+export const MAX_SCAN_LINE_CHARS = 64 * 1024
+
+/** Matched-line text returned to the caller is cut here (the tool shows 2000). */
+const MAX_MATCH_TEXT_CHARS = 4 * 1024
+
+/**
+ * How long reads already in flight may still complete after `maxMillis`
+ * before the search returns without them (a FIFO or a stalled server would
+ * otherwise hold it forever).
+ */
+const READ_GRACE_MS = 2_000
 
 /** How much of a file is inspected for NUL bytes. */
 const SNIFF_BYTES = 8 * 1024
@@ -123,7 +155,32 @@ function hasNulByte(buf: Buffer): boolean {
 // ---------------------------------------------------------------------------
 
 /** `(?i)`, `(?im)`, `(?-i)`, … as produced by ripgrep/Python users. */
-const LEADING_FLAGS = /^\(\?([a-zA-Z]+|-?[a-zA-Z]*)\)/
+const LEADING_FLAGS = /^\(\?(-?[a-zA-Z]+)\)/
+
+/**
+ * Files are matched **one line at a time** (like ripgrep without `-U`), so
+ * nothing can match across a line break. Patterns that only make sense across
+ * lines are rejected instead of silently never matching.
+ */
+function assertSingleLine(pattern: string, source: string, flags: string): void {
+  if (flags.includes("s")) {
+    throw new Error(
+      `Pattern ${JSON.stringify(pattern)}: (?s) makes "." match newlines, but grep matches ` +
+        `one line at a time, so a match can never span lines. Drop (?s) and search for ` +
+        `one line, or use the read tool on the file.`
+    )
+  }
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === "\n" || (ch === "\\" && source[i + 1] === "n")) {
+      throw new Error(
+        `Pattern ${JSON.stringify(pattern)}: contains a newline (\\n), but grep matches ` +
+          `one line at a time, so it can never match. Search for a single line instead.`
+      )
+    }
+    if (ch === "\\") i += 1 // skip the escaped character (`\\n` is a literal backslash + n)
+  }
+}
 
 /**
  * Compile a search pattern, lifting leading inline flags into `RegExp` flags
@@ -133,9 +190,10 @@ const LEADING_FLAGS = /^\(\?([a-zA-Z]+|-?[a-zA-Z]*)\)/
  *   "(?i)foo(?-i)" -> /foo/i   (only the *leading* group is lifted; a later
  *                               `(?-i)` is left to the engine, which rejects it)
  *
- * Anything the engine cannot parse throws an Error that names the pattern and,
- * for the two common traps (`(?i)` in the middle, unbalanced group), says what
- * to do instead.
+ * `(?m)` is accepted and harmless (each line is matched on its own, so `^`/`$`
+ * already anchor at line boundaries). `(?s)` and `\n` are rejected: matching is
+ * line by line. Anything the engine cannot parse throws an Error that names the
+ * pattern and, for the common traps, says what to do instead.
  */
 export function compileSearchPattern(pattern: string): RegExp {
   if (pattern === "") throw new Error("Empty search pattern: provide a regular expression to match")
@@ -146,16 +204,12 @@ export function compileSearchPattern(pattern: string): RegExp {
   for (;;) {
     const m = LEADING_FLAGS.exec(source)
     if (m === null) break
+    // `(?:`, `(?=`, `(?<name>` never match LEADING_FLAGS (non-letter after `?`).
     const group = m[1] as string
-    // Only accept pure flag groups (i / m / s, optionally a "-" and more of
-    // them). `(?:`, `(?=`, `(?<name>` must fall through to the engine.
-    if (!/^-?[ims]*$/.test(group) || group === "-") break
     const negated = group.startsWith("-")
     const letters = negated ? group.slice(1) : group
-    if (letters === "") break
     for (const letter of letters) {
-      const known = "ims".includes(letter)
-      if (!known) {
+      if (!"ims".includes(letter)) {
         throw new Error(
           `Unsupported inline flag (?${letter}) in pattern ${JSON.stringify(pattern)}: ` +
             `only (?i), (?m) and (?s) can be lifted into JavaScript regex flags`
@@ -170,6 +224,8 @@ export function compileSearchPattern(pattern: string): RegExp {
   if (source === "") {
     throw new Error(`Pattern ${JSON.stringify(pattern)} contains only inline flags and nothing to match`)
   }
+
+  assertSingleLine(pattern, source, flags)
 
   try {
     return new RegExp(source, flags)
@@ -193,14 +249,51 @@ export function compileSearchPattern(pattern: string): RegExp {
 interface Candidate {
   /** Absolute canonical remote path. */
   absolute: string
-  /** Bytes to request (min(size, maxFileSize)). */
+  /** Bytes admitted against the byte budget (min(size, maxFileSize)). */
   want: number
+  /**
+   * The listing entry is a symlink: its listing size is the link text, so the
+   * target is resolved (realpath + stat) before reading.
+   */
+  symlink: boolean
 }
+
+type ReadOutcome =
+  | { kind: "data"; buf: Buffer }
+  /** Unreadable, vanished, or a symlink that is dangling / not a regular file / outside the root. */
+  | { kind: "skip" }
+  /** A symlink whose target is larger than `maxFileSize`. */
+  | { kind: "large" }
 
 interface PendingRead {
   candidate: Candidate
-  /** Resolves to `null` when the file became unreadable — never rejects. */
-  promise: Promise<Buffer | null>
+  /** Never rejects. */
+  promise: Promise<ReadOutcome>
+}
+
+/** Thrown when one file's regex matching exceeds `regexTimeoutMillis`. */
+export class RegexTimeoutError extends Error {
+  constructor(pattern: string, path: string, millis: number) {
+    super(
+      `Regular expression ${JSON.stringify(pattern)} took longer than ${millis} ms on ${path} ` +
+        `and was stopped. The pattern most likely backtracks catastrophically (nested ` +
+        `quantifiers such as (a+)+ or (\\w+\\s*)+); simplify it or anchor it more tightly.`
+    )
+    this.name = "RegexTimeoutError"
+  }
+}
+
+const TIMED_OUT = Symbol("timedOut")
+
+/** Resolve `promise`, or `TIMED_OUT` once `deadline` (epoch ms) passes. */
+function raceDeadline<T>(promise: Promise<T>, deadline: number): Promise<T | typeof TIMED_OUT> {
+  const wait = deadline - Date.now()
+  if (wait <= 0) return Promise.race([promise, Promise.resolve(TIMED_OUT)])
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), wait)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 export async function searchFiles(
@@ -212,23 +305,55 @@ export async function searchFiles(
   const maxBytes = Math.max(0, opts.maxBytes ?? SEARCH_DEFAULTS.maxBytes)
   const maxFileSize = Math.max(0, opts.maxFileSize ?? SEARCH_DEFAULTS.maxFileSize)
   const maxMillis = Math.max(0, opts.maxMillis ?? SEARCH_DEFAULTS.maxMillis)
+  const regexTimeoutMillis = Math.max(1, opts.regexTimeoutMillis ?? SEARCH_DEFAULTS.regexTimeoutMillis)
 
-  // Compiled before walking: an invalid pattern must fail before any I/O.
+  // Compiled before walking: an invalid pattern or include glob must fail
+  // before any I/O.
   const re = compileSearchPattern(opts.pattern)
   const caseInsensitiveGlob = ops.kind === "windows"
+  const include = opts.include !== undefined && opts.include !== "" ? opts.include : undefined
+  if (include !== undefined) assertValidGlob(include, { caseInsensitive: caseInsensitiveGlob })
   const startedAt = Date.now()
+  const deadline = startedAt + maxMillis
+  const root = ops.normalize(opts.root)
 
-  const walkResult = await walk(remoteFs, ops, opts.root, {
-    ...(opts.walkLimits ?? {}),
-    maxMillis: opts.walkLimits?.maxMillis ?? maxMillis,
-    ignore: opts.ignore,
-  })
+  // ---------------------------------------------------------------------
+  // Listing. A root that cannot be listed is either a single file (search it)
+  // or a real error (missing path, permission denied, dead transport) that
+  // must reach the caller instead of becoming "no matches".
+  // ---------------------------------------------------------------------
+  let walkResult: WalkResult
+  let singleFile: Candidate | null = null
+  let singleFileLarge = false
+  try {
+    walkResult = await walk(remoteFs, ops, root, {
+      ...(opts.walkLimits ?? {}),
+      maxMillis: opts.walkLimits?.maxMillis ?? maxMillis,
+      ignore: opts.ignore,
+    })
+  } catch (err) {
+    const st = await remoteFs.stat(root).catch(() => null)
+    if (st === null || st.dir) throw err
+    if (!st.file) {
+      throw new Error(`Cannot search ${root}: not a regular file or directory (FIFO, socket or device)`)
+    }
+    walkResult = { files: [], entries: 1, truncated: false, skippedSpecial: 0, unreadableDirs: 0 }
+    if (st.size > maxFileSize) singleFileLarge = true
+    else {
+      singleFile = {
+        absolute: root,
+        want: st.size > 0 ? st.size : maxFileSize,
+        symlink: false,
+      }
+    }
+  }
 
   const matches: SearchMatch[] = []
   let scannedBytes = 0
   let scannedFiles = 0
   let skippedBinary = 0
-  let skippedLarge = 0
+  let skippedLarge = singleFileLarge ? 1 : 0
+  let longLines = 0
   let truncated = false
   let reason: SearchResult["reason"]
 
@@ -245,7 +370,6 @@ export async function searchFiles(
     walkTruncated && scannedFiles === 0 ? "walk" : "time"
 
   let stopped = false
-  let matchCapHit = false
   const stopFor = (why: NonNullable<SearchResult["reason"]>): void => {
     if (stopped) return
     truncated = true
@@ -257,14 +381,21 @@ export async function searchFiles(
   // Candidate set — every filter that costs no I/O happens first, so the
   // `include` glob and the binary/size heuristics never touch the wire.
   // ---------------------------------------------------------------------
-  const candidates: Candidate[] = []
+  const candidates: Candidate[] = singleFile !== null ? [singleFile] : []
   for (const file of walkResult.files) {
     if (file.dirent.dir) continue
-    if (opts.include !== undefined && opts.include !== "") {
-      if (!matchGlob(opts.include, file.rel, { caseInsensitive: caseInsensitiveGlob })) continue
+    if (include !== undefined) {
+      if (!matchGlob(include, file.rel, { caseInsensitive: caseInsensitiveGlob })) continue
     }
     if (isBinaryExtension(file.rel)) {
       skippedBinary += 1
+      continue
+    }
+    const absolute = ops.join(root, file.rel)
+    if (file.dirent.symlink) {
+      // The listing size is the link text; the real size is checked after
+      // resolving, against the full per-file cap admitted here.
+      candidates.push({ absolute, want: maxFileSize, symlink: true })
       continue
     }
     if (file.dirent.size > maxFileSize) {
@@ -272,11 +403,36 @@ export async function searchFiles(
       continue
     }
     candidates.push({
-      absolute: ops.join(opts.root, file.rel),
+      absolute,
       // `size === 0` is "unknown" for a few servers; asking for the cap then
-      // costs a single EOF read instead of silently searching nothing.
+      // costs a single EOF read instead of silently searching nothing. The
+      // unused part of the admission is refunded once the read completes.
       want: file.dirent.size > 0 ? Math.min(file.dirent.size, maxFileSize) : maxFileSize,
+      symlink: false,
     })
+  }
+
+  // Resolved lazily, once: symlink targets must stay inside the search root.
+  let rootReal: Promise<string> | null = null
+  const resolveRoot = (): Promise<string> => {
+    rootReal ??= remoteFs.realpath(root).then(
+      (p) => ops.normalize(p),
+      () => root
+    )
+    return rootReal
+  }
+
+  const readCandidate = async (candidate: Candidate): Promise<ReadOutcome> => {
+    if (!candidate.symlink) {
+      return { kind: "data", buf: await remoteFs.readPrefix(candidate.absolute, candidate.want) }
+    }
+    const [target, base] = await Promise.all([remoteFs.realpath(candidate.absolute), resolveRoot()])
+    const real = ops.normalize(target)
+    if (!ops.contains(base, real)) return { kind: "skip" }
+    const st = await remoteFs.stat(real)
+    if (st === null || !st.file) return { kind: "skip" }
+    if (st.size > maxFileSize) return { kind: "large" }
+    return { kind: "data", buf: await remoteFs.readPrefix(real, st.size > 0 ? st.size : maxFileSize) }
   }
 
   // ---------------------------------------------------------------------
@@ -288,18 +444,21 @@ export async function searchFiles(
   // ---------------------------------------------------------------------
   const window = Math.max(1, opts.walkLimits?.concurrency ?? WALK_DEFAULTS.concurrency)
   const inFlight: PendingRead[] = []
+  let inFlightHead = 0
   let nextIndex = 0
   let admittedBytes = 0
 
   const fill = (): void => {
-    while (!stopped && inFlight.length < window && nextIndex < candidates.length) {
-      if (Date.now() - startedAt > maxMillis) {
+    while (!stopped && inFlight.length - inFlightHead < window && nextIndex < candidates.length) {
+      if (Date.now() > deadline) {
         stopFor(stopReasonForTime())
         return
       }
       const candidate = candidates[nextIndex] as Candidate
       if (admittedBytes + candidate.want > maxBytes) {
-        stopFor("bytes")
+        // Something still in flight may refund its admission; only give up
+        // when nothing is pending.
+        if (inFlight.length - inFlightHead === 0) stopFor("bytes")
         return
       }
       nextIndex += 1
@@ -308,61 +467,100 @@ export async function searchFiles(
         candidate,
         // A file that vanished between listing and read must not abort a
         // whole-tree search.
-        promise: remoteFs.readPrefix(candidate.absolute, candidate.want).catch(() => null),
+        promise: readCandidate(candidate).catch((): ReadOutcome => ({ kind: "skip" })),
       })
     }
   }
 
-  fill()
-  // `stopped` only prevents *new* reads from being launched: buffers already in
-  // hand are still scanned (their bytes are already paid for).
-  while (inFlight.length > 0) {
-    if (Date.now() - startedAt > maxMillis) {
-      stopFor(stopReasonForTime())
-      break
-    }
-    const entry = inFlight.shift() as PendingRead
-    const buf = await entry.promise
-    if (buf === null) {
-      fill()
-      continue
-    }
+  // Lazily started: a search with no candidates never spawns a worker.
+  let matcher: RegexMatcher | null = null
 
-    scannedFiles += 1
-    scannedBytes += buf.length
-
-    if (hasNulByte(buf)) {
-      skippedBinary += 1
-      fill()
-      continue
-    }
-
-    // Non-fatal UTF-8: invalid sequences become U+FFFD rather than throwing.
-    const text = new TextDecoder("utf-8").decode(buf)
-    const lines = text.split("\n")
-
-    for (let i = 0; i < lines.length; i++) {
-      const raw = lines[i] as string
-      // CRLF tolerant: the model never wants the `\r`.
-      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw
-      if (!re.test(line)) continue
-      if (matches.length >= maxMatches) {
-        matchCapHit = true
+  try {
+    fill()
+    // `stopped` only prevents *new* reads from being launched: buffers already
+    // in hand are still scanned (their bytes are already paid for), within a
+    // short grace period so a hung read (FIFO, stalled server) cannot hold the
+    // search past its budget.
+    while (inFlightHead < inFlight.length) {
+      if (Date.now() > deadline) {
+        stopFor(stopReasonForTime())
         break
       }
-      matches.push({ path: entry.candidate.absolute, line: i + 1, text: line })
+      const entry = inFlight[inFlightHead] as PendingRead
+      inFlightHead += 1
+      const outcome = await raceDeadline(entry.promise, deadline + READ_GRACE_MS)
+      if (outcome === TIMED_OUT) {
+        stopFor(stopReasonForTime())
+        break
+      }
+
+      const received = outcome.kind === "data" ? outcome.buf.length : 0
+      // Refund the unused part of the admission (empty files, `size === 0`
+      // servers, symlinks, failed reads) before admitting more work.
+      admittedBytes -= entry.candidate.want - Math.min(received, entry.candidate.want)
+
+      if (outcome.kind === "large") {
+        skippedLarge += 1
+        fill()
+        continue
+      }
+      if (outcome.kind === "skip") {
+        fill()
+        continue
+      }
+      const buf = outcome.buf
+
+      scannedFiles += 1
+      scannedBytes += buf.length
+
+      if (hasNulByte(buf)) {
+        skippedBinary += 1
+        fill()
+        continue
+      }
+
+      if (buf.length > 0) {
+        matcher ??= new RegexMatcher({
+          source: re.source,
+          flags: re.flags,
+          maxLineChars: MAX_SCAN_LINE_CHARS,
+          maxTextChars: MAX_MATCH_TEXT_CHARS,
+        })
+        const budgetLeft = deadline + READ_GRACE_MS - Date.now()
+        const timeout = Math.min(regexTimeoutMillis, Math.max(0, budgetLeft))
+        const result = await matcher.match(buf, maxMatches - matches.length, timeout)
+        if (result.timedOut) {
+          // The overall budget ran out first: an honest time truncation.
+          if (timeout < regexTimeoutMillis) {
+            stopFor("time")
+            break
+          }
+          throw new RegexTimeoutError(opts.pattern, entry.candidate.absolute, regexTimeoutMillis)
+        }
+        longLines += result.longLines
+        for (const m of result.matches) {
+          matches.push({ path: entry.candidate.absolute, line: m.line, text: m.text })
+        }
+        if (result.capHit) {
+          stopFor("matches")
+          break
+        }
+      }
+      fill()
     }
-    if (matchCapHit) {
-      stopFor("matches")
-      break
-    }
-    fill()
+    if (!stopped && nextIndex < candidates.length) stopFor("bytes")
+  } finally {
+    if (matcher !== null) void matcher.close()
   }
 
-  // Drain whatever was already in flight when a budget tripped: the reads are
-  // cached with `.catch()`, this just avoids leaving SFTP sessions open behind
-  // the caller's back.
-  await Promise.allSettled(inFlight.map((entry) => entry.promise))
+  // Reads still in flight when a budget tripped are already `.catch()`ed; give
+  // them until the budget (plus grace) to close their SFTP handles, but never
+  // hold the result hostage to a read that will not finish.
+  const pendingReads = inFlight.slice(inFlightHead).map((entry) => entry.promise)
+  if (pendingReads.length > 0) {
+    const until = Math.min(deadline + READ_GRACE_MS, Date.now() + READ_GRACE_MS)
+    await raceDeadline(Promise.allSettled(pendingReads), until)
+  }
 
   if (!truncated && walkTruncated) {
     // The listing itself was cut short (depth/entries/time) — the caller must
@@ -381,5 +579,7 @@ export async function searchFiles(
     scannedFiles,
     skippedBinary,
     skippedLarge,
+    skippedSpecial: walkResult.skippedSpecial,
+    longLines,
   }
 }

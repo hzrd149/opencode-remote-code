@@ -12,6 +12,7 @@
  * | `**\/`         | zero *or more* complete directories (so it also matches the   |
  * |                | file directly inside the root)                                |
  * | `{a,b}`        | alternation; nested, and commas may be escaped by nesting     |
+ * |                | (capped at 256 alternatives; `{id}` without a comma is literal) |
  * | `[abc]`        | character class; `[!abc]` / `[^abc]` negated (never matches `/`) |
  *
  * Two conveniences the tools depend on:
@@ -38,6 +39,11 @@ const CACHE_LIMIT = 128
 // Normalisation
 // ---------------------------------------------------------------------------
 
+/** Most alternatives one pattern may expand to (`{a,b}` × 25 would be 2^25 strings). */
+export const MAX_BRACE_EXPANSION = 256
+/** Deepest allowed `{…{…}…}` nesting. */
+export const MAX_BRACE_NESTING = 8
+
 function toForwardSlashes(p: string): string {
   return p.replace(/\\/g, "/")
 }
@@ -49,8 +55,30 @@ function stripDotSlash(p: string): string {
   return out
 }
 
+/**
+ * Separators, `./`, and the redundant-wildcard rewrites that keep the compiled
+ * regexp free of stacked quantifiers (catastrophic backtracking):
+ *
+ *   `***`        -> `**`
+ *   `**\/**\/`   -> `**\/`         (repeated "any directories")
+ *   `a/**\/**`   -> `a/**`
+ *   `src/`       -> `src/**`       (a trailing separator names a directory;
+ *   `src/**\/`   -> `src/**`        the walk lists files, so match its contents)
+ */
 function normalizePattern(pattern: string): string {
-  return stripDotSlash(toForwardSlashes(pattern))
+  let out = stripDotSlash(toForwardSlashes(pattern))
+  out = out.replace(/\*{3,}/g, "**")
+  let prev: string
+  do {
+    prev = out
+    out = out.replace(/(^|\/)\*\*\/\*\*(?=\/|$)/g, "$1**")
+  } while (out !== prev)
+  if (out.length > 1 && out.endsWith("/")) {
+    out = out.replace(/\/+$/, "")
+    if (out === "") out = "**"
+    else if (!out.endsWith("**")) out = `${out}/**`
+  }
+  return out
 }
 
 function basenameOf(relPath: string): string {
@@ -63,26 +91,75 @@ function basenameOf(relPath: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * `a{b,c}d` -> `a b d`... precisely: `["abd","acd"]`. Nested braces and commas
- * inside nested braces are handled; an unbalanced brace is left literal.
+ * `a{b,c}d` -> `["abd","acd"]`. Nested braces and commas inside nested braces
+ * are handled; an unbalanced brace is left literal, and so is a brace group
+ * without a top-level comma (`[id].tsx`-style routes such as `{id}` or
+ * `{...slug}` are names, not alternations — same as bash).
+ *
+ * Throws when the expansion would exceed {@link MAX_BRACE_EXPANSION}
+ * alternatives or {@link MAX_BRACE_NESTING} levels: a model-supplied pattern
+ * must never be able to allocate exponentially many strings.
  */
 export function expandBraces(pattern: string): string[] {
-  const open = pattern.indexOf("{")
-  if (open === -1) return [pattern]
+  checkNesting(pattern)
+  const out: string[] = []
+  expandInto(pattern, 0, out, pattern)
+  return out
+}
 
-  const close = findClosingBrace(pattern, open)
-  if (close === -1) return [pattern]
+function checkNesting(pattern: string): void {
+  let depth = 0
+  let max = 0
+  for (const ch of pattern) {
+    if (ch === "{") max = Math.max(max, ++depth)
+    else if (ch === "}" && depth > 0) depth -= 1
+  }
+  if (max > MAX_BRACE_NESTING) {
+    throw new Error(
+      `Glob pattern ${JSON.stringify(pattern)} nests braces ${max} levels deep ` +
+        `(limit ${MAX_BRACE_NESTING}); simplify the pattern`
+    )
+  }
+}
+
+function expandInto(pattern: string, from: number, out: string[], original: string): void {
+  let open = pattern.indexOf("{", from)
+  let close = -1
+  let parts: string[] | null = null
+  while (open !== -1) {
+    close = findClosingBrace(pattern, open)
+    if (close === -1) {
+      open = -1
+      break
+    }
+    const split = splitTopLevel(pattern.slice(open + 1, close))
+    if (split.length > 1) {
+      parts = split
+      break
+    }
+    // `{id}`: literal braces; keep looking inside and after it.
+    open = pattern.indexOf("{", open + 1)
+  }
+
+  if (open === -1 || parts === null) {
+    if (out.length >= MAX_BRACE_EXPANSION) throw tooManyAlternatives(original)
+    out.push(pattern)
+    return
+  }
 
   const prefix = pattern.slice(0, open)
-  const body = pattern.slice(open + 1, close)
   const suffix = pattern.slice(close + 1)
-
-  const out: string[] = []
-  for (const alternative of splitTopLevel(body)) {
-    // Recursion covers both `a{b,{c,d}}e` and a second brace later in the string.
-    for (const expanded of expandBraces(prefix + alternative + suffix)) out.push(expanded)
+  for (const alternative of parts) {
+    // Re-scan from the start of the alternative: it may hold nested groups.
+    expandInto(prefix + alternative + suffix, prefix.length, out, original)
   }
-  return out
+}
+
+function tooManyAlternatives(pattern: string): Error {
+  return new Error(
+    `Glob pattern ${JSON.stringify(pattern)} expands to more than ${MAX_BRACE_EXPANSION} ` +
+      `alternatives; use fewer or smaller {a,b} groups`
+  )
 }
 
 function findClosingBrace(pattern: string, open: number): number {
@@ -126,7 +203,18 @@ function escapeLiteral(ch: string): string {
   return REGEX_METACHARS.test(ch) ? `\\${ch}` : ch
 }
 
-/** `[abc]`, `[!a-z]`, `[^a-z]`; returns `null` when the class is unterminated (then `[` is literal). */
+/** Escape one character for use inside a regex `[...]` class. */
+function escapeClassChar(ch: string): string {
+  return ch === "\\" || ch === "]" || ch === "^" || ch === "-" || ch === "[" ? `\\${ch}` : ch
+}
+
+/**
+ * `[abc]`, `[a-z]`, `[!a-z]`, `[^a-z]`; returns `null` when the class is
+ * unterminated (then `[` is literal). A class never matches `/` — `*` does not
+ * cross a separator, so neither may `[!x]` or a range such as `[.-0]` that
+ * happens to span it. A reversed range (`[z-a]`) is a clear error instead of an
+ * unhandled `SyntaxError` from the regex engine.
+ */
 function parseCharClass(
   pattern: string,
   start: number
@@ -138,22 +226,31 @@ function parseCharClass(
     i += 1
   }
 
+  const chars = [...pattern.slice(i)]
   let body = ""
-  let bodyHasSlash = false
-  while (i < pattern.length) {
-    const ch = pattern[i] as string
-    if (ch === "]" && body !== "") {
-      // A negated class must not match "/" either — `*` does not cross a
-      // separator, so neither should `[!x]`.
-      const negated = negate ? (bodyHasSlash ? "^" : "^/") : ""
-      return { source: `[${negated}${body}]`, next: i + 1 }
+  let count = 0
+  for (let k = 0; k < chars.length; k++) {
+    const ch = chars[k] as string
+    if (ch === "]" && count > 0) {
+      const consumed = chars.slice(0, k + 1).join("").length
+      const source = negate ? `[^/${body}]` : `(?!/)[${body}]`
+      return { source, next: i + consumed }
     }
-    if (ch === "\\" || ch === "]" || ch === "^") body += `\\${ch}`
-    else {
-      body += ch
-      if (ch === "/") bodyHasSlash = true
+    const next = chars[k + 1]
+    const after = chars[k + 2]
+    if (next === "-" && after !== undefined && after !== "]") {
+      if ((ch.codePointAt(0) as number) > (after.codePointAt(0) as number)) {
+        throw new Error(
+          `Invalid glob character range [${ch}-${after}] in ${JSON.stringify(pattern)}: ` +
+            `the start of a range must not be after its end`
+        )
+      }
+      body += `${escapeClassChar(ch)}-${escapeClassChar(after)}`
+      k += 2
+    } else {
+      body += escapeClassChar(ch)
     }
-    i += 1
+    count += 1
   }
   return null
 }
@@ -233,10 +330,16 @@ function patternToSource(pattern: string): string {
  * Note: when the pattern contains no `/`, the regexp is meant to be applied to a
  * *basename* (see {@link matchGlob}); applying it to a full relative path would
  * never match.
+ *
+ * Throws a descriptive `Error` for patterns that cannot be compiled safely
+ * (too many brace alternatives, reversed ranges).
  */
 export function globToRegExp(pattern: string, opts: GlobOptions = {}): RegExp {
-  const normalized = normalizePattern(pattern)
-  const source = expandBraces(normalized).map(patternToSource).join("|")
+  return build(expandBraces(normalizePattern(pattern)), opts)
+}
+
+function build(alternatives: string[], opts: GlobOptions): RegExp {
+  const source = alternatives.map(patternToSource).join("|")
   return new RegExp(`^(?:${source})$`, opts.caseInsensitive ? "i" : "")
 }
 
@@ -252,15 +355,22 @@ function compile(pattern: string, opts: GlobOptions): CompiledMatcher {
   const cached = matcherCache.get(key)
   if (cached !== undefined) return cached
 
-  const normalized = normalizePattern(pattern)
-  const alternatives = expandBraces(normalized)
+  const alternatives = expandBraces(normalizePattern(pattern))
   const matcher: CompiledMatcher = {
-    re: globToRegExp(pattern, opts),
+    re: build(alternatives, opts),
     basenameOnly: !alternatives.some((alt) => alt.includes("/")),
   }
   if (matcherCache.size >= CACHE_LIMIT) matcherCache.clear()
   matcherCache.set(key, matcher)
   return matcher
+}
+
+/**
+ * Validate a glob up front (before any I/O). Throws the same descriptive error
+ * `matchGlob` would.
+ */
+export function assertValidGlob(pattern: string, opts: GlobOptions = {}): void {
+  compile(pattern, opts)
 }
 
 /** Does `relPath` (a walk-relative path, forward slashes) match `pattern`? */

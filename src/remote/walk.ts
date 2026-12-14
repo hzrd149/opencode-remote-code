@@ -16,9 +16,20 @@
  *
  * Symlinked directories are never followed: SFTP `readdir` reports listing
  * attributes, so a symlink shows up with `symlink: true` (and `dir: false` on
- * most servers). Following it would make `a -> ..` loop forever.
+ * most servers). Following it would make `a -> ..` loop forever. Symlinks are
+ * still *reported* (with `dirent.symlink`) so `glob` can list them; a consumer
+ * that reads files must resolve them itself — the listing size is the length
+ * of the link text, not of the target (see `search.ts`).
+ *
+ * FIFOs, sockets and devices are skipped: an SFTP `open`/`read` on them can
+ * block forever.
+ *
+ * A failure to list the **root** is thrown (missing path, permission denied,
+ * not a directory, dead transport): swallowing it would turn into a confident
+ * "No files found". Failures below the root only lose that subtree.
  */
 import type { RemotePathOps } from "../platform/path.js"
+import { DEFAULT_IGNORE } from "../limits.js"
 import type { RemoteDirent, RemoteFs } from "./fs.js"
 
 export interface WalkLimits {
@@ -52,29 +63,18 @@ export interface WalkResult {
   entries: number
   truncated: boolean
   reason?: "entries" | "time" | "depth"
+  /** FIFOs, sockets and devices seen and skipped (never reported, never read). */
+  skippedSpecial: number
+  /** Subdirectories that could not be listed (permissions, races). */
+  unreadableDirs: number
 }
 
 /**
  * DESIGN §7.2 defaults: build output, VCS metadata, caches and vendored
- * dependencies. Matched against the directory *name* at any depth.
+ * dependencies. Matched against the directory *name* at any depth. One list,
+ * owned by `limits.ts`, so the walk and the tools can never drift apart.
  */
-export const DEFAULT_WALK_IGNORE: readonly string[] = [
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  "target",
-  ".venv",
-  "venv",
-  "vendor",
-  "__pycache__",
-  ".next",
-  "$RECYCLE.BIN",
-  "System Volume Information",
-  "Windows.old",
-  ".pnpm-store",
-  ".Trash",
-]
+export const DEFAULT_WALK_IGNORE: readonly string[] = DEFAULT_IGNORE
 
 export const WALK_DEFAULTS = {
   maxDepth: 12,
@@ -118,8 +118,13 @@ export async function walk(
   const startedAt = Date.now()
 
   const files: WalkFile[] = []
+  // FIFO with a moving head: `Array#shift` is O(n) per call on a big tree.
   const queue: DirTask[] = [{ abs: startAbs, rel: "", depth: 0 }]
+  let head = 0
   let entries = 0
+  let skippedSpecial = 0
+  let unreadableDirs = 0
+  let rootError: unknown
   let truncated = false
   let reason: WalkResult["reason"]
   let stopped = false
@@ -151,10 +156,17 @@ export async function walk(
     let list: RemoteDirent[]
     try {
       list = await remoteFs.readdir(task.abs)
-    } catch {
+    } catch (err) {
+      if (task.depth === 0) {
+        // The caller asked about *this* path; it must hear why it failed.
+        rootError = err
+        stopped = true
+        return
+      }
       // Unreadable directory (permissions, a race with a delete, a dangling
       // mount). One lost subtree must never fail the whole listing.
       entries += 1
+      unreadableDirs += 1
       return
     }
 
@@ -170,16 +182,25 @@ export async function walk(
 
       const rel = task.rel === "" ? dirent.name : `${task.rel}/${dirent.name}`
 
+      // Symlinks first: on POSIX servers a symlink to a directory is listed
+      // with `dir: false`, so it must not fall through to the file branch
+      // unexamined. Never traversed (loop protection); reported as an entry
+      // unless the server says it is a directory and dirs were not asked for.
+      if (dirent.symlink) {
+        if (!dirent.dir || includeDirs) files.push({ rel, dirent })
+        continue
+      }
+
       if (!dirent.dir) {
+        if (dirent.file === false) {
+          // FIFO / socket / device: reading it can hang the SFTP channel.
+          skippedSpecial += 1
+          continue
+        }
         files.push({ rel, dirent })
         continue
       }
 
-      // A symlink that points at a directory: never traversed (loop protection).
-      if (dirent.symlink) {
-        if (includeDirs) files.push({ rel, dirent })
-        continue
-      }
       if (ignore.has(fold(dirent.name))) continue
       if (includeDirs) files.push({ rel, dirent })
 
@@ -199,8 +220,10 @@ export async function walk(
   })
 
   const pump = (): void => {
-    while (!stopped && inflight < concurrency && queue.length > 0) {
-      const task = queue.shift() as DirTask
+    while (!stopped && inflight < concurrency && head < queue.length) {
+      const task = queue[head] as DirTask
+      queue[head] = undefined as unknown as DirTask
+      head += 1
       inflight += 1
       // `visit` swallows its own errors; the catch is only a belt-and-braces
       // guard so a programming error cannot leave the walk unresolved.
@@ -215,12 +238,13 @@ export async function walk(
         }
       )
     }
-    if (inflight === 0 && (stopped || queue.length === 0)) resolveDone()
+    if (inflight === 0 && (stopped || head >= queue.length)) resolveDone()
   }
 
   pump()
   await done
+  if (rootError !== undefined) throw rootError
 
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
-  return { files, entries, truncated, reason }
+  return { files, entries, truncated, reason, skippedSpecial, unreadableDirs }
 }
