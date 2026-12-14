@@ -18,6 +18,8 @@ export interface RuntimeTarget {
 }
 export interface RuntimeConnectInput { sessionID: string; target: RuntimeTarget }
 export interface RuntimeSessionInput { sessionID: string }
+/** Reconnect to the session's persisted non-secret target; `target` overrides parts of it (e.g. auth). */
+export interface RuntimeReconnectInput { sessionID: string; target?: RuntimeTarget }
 export interface RuntimeStatus {
   sessionID: string
   phase: "local" | "connecting" | "connected" | "failed"
@@ -53,5 +55,6 @@ export const RemoteRuntime = Rpc.define({
     connect: { input: { type: "object", properties: { sessionID: session, target: RuntimeTargetSchema }, required: ["sessionID", "target"], additionalProperties: false }, output, errors },
     status: { input: sessionInput, output, errors },
     disconnect: { input: sessionInput, output, errors },
+    reconnect: { input: { type: "object", properties: { sessionID: session, target: RuntimeTargetSchema }, required: ["sessionID"], additionalProperties: false }, output, errors },
   },
 })
