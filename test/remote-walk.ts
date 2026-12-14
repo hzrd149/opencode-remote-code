@@ -56,6 +56,10 @@ const rels = (result) => result.files.map((f) => f.rel)
 interface FakeNode {
   dir: boolean
   symlink: boolean
+  /** FIFO / socket / device: listed with `file: false`. */
+  special?: boolean
+  /** Symlink target (absolute). */
+  target?: string
   content: Buffer
   mtime: number
 }
@@ -68,7 +72,12 @@ class FakeFs implements RemoteFs {
   readdirPaths: string[]
   readsInFlight: number
   maxConcurrentReads: number
+  /** Paths whose reads never complete (a FIFO on a real server). */
+  hang: Set<string>
+  readPaths: string[]
   constructor() {
+    this.hang = new Set()
+    this.readPaths = []
     this.nodes = new Map()
     this.denied = new Set()
     this.readdirDelayMs = 0
@@ -85,6 +94,8 @@ class FakeFs implements RemoteFs {
     this.nodes.set(path, {
       dir: spec.dir ?? false,
       symlink: spec.symlink ?? false,
+      special: spec.special,
+      target: spec.target,
       content: Buffer.isBuffer(spec.content) ? spec.content : Buffer.from(spec.content ?? "", "utf8"),
       mtime: spec.mtime ?? DEFAULT_MTIME,
     })
@@ -109,12 +120,34 @@ class FakeFs implements RemoteFs {
     return this.put(p, { symlink: true, content: "" })
   }
 
+  /** A POSIX symlink as SFTP lists it: lstat attributes, `dir: false`, size = link text. */
+  symlinkTo(p: string, target: string) {
+    return this.put(p, { symlink: true, target: ops.normalize(target) })
+  }
+
+  /** A FIFO / socket / device node. */
+  special(p: string) {
+    return this.put(p, { special: true })
+  }
+
+  /** Follow symlinks; `undefined` when dangling. */
+  resolve(path: string, hops = 0): string | undefined {
+    const node = this.nodes.get(path)
+    if (node === undefined) return undefined
+    if (node.symlink && node.target !== undefined) {
+      if (hops > 8) return undefined
+      return this.resolve(node.target, hops + 1)
+    }
+    return path
+  }
+
   deny(p) {
     this.denied.add(ops.normalize(p))
     return this
   }
 
   sizeOf(node) {
+    if (node.symlink && node.target !== undefined) return node.target.length
     return node.dir ? 0 : node.content.length
   }
 
@@ -124,6 +157,7 @@ class FakeFs implements RemoteFs {
       name: ops.basename(path),
       dir: node.dir,
       symlink: node.symlink,
+      ...(node.special ? { file: false } : node.dir || node.symlink ? {} : { file: true }),
       size: this.sizeOf(node),
       mtime: node.mtime,
     }
@@ -131,11 +165,14 @@ class FakeFs implements RemoteFs {
 
   // --- RemoteFs ------------------------------------------------------------
   async realpath(p) {
-    return ops.normalize(p)
+    const resolved = this.resolve(ops.normalize(p))
+    if (resolved === undefined) throw new Error(`no such file: ${p}`)
+    return resolved
   }
 
   async stat(p) {
-    return this.lstat(p)
+    const resolved = this.resolve(ops.normalize(p))
+    return resolved === undefined ? null : this.lstat(resolved)
   }
 
   async lstat(p) {
@@ -143,7 +180,7 @@ class FakeFs implements RemoteFs {
     if (node === undefined) return null
     return {
       dir: node.dir,
-      file: !node.dir && !node.symlink,
+      file: !node.dir && !node.symlink && !node.special,
       symlink: node.symlink,
       size: this.sizeOf(node),
       mtime: node.mtime,
@@ -166,6 +203,8 @@ class FakeFs implements RemoteFs {
 
   async readPrefix(p, bytes) {
     const path = ops.normalize(p)
+    this.readPaths.push(path)
+    if (this.hang.has(path)) return new Promise<Buffer>(() => {})
     this.readsInFlight += 1
     this.maxConcurrentReads = Math.max(this.maxConcurrentReads, this.readsInFlight)
     try {
@@ -312,13 +351,14 @@ await check("walk: an unreadable directory is counted, skipped and not fatal", a
   assert.equal(r.entries, 3)
 })
 
-await check("walk: a root that is not a directory yields an empty, non-fatal result", async () => {
+await check("walk: a root that cannot be listed is an error, not an empty result", async () => {
   const f = new FakeFs()
   f.file("/root/a.txt", "a")
-  const r = await walk(f, ops, "/root/a.txt")
-  assert.deepEqual(r.files, [])
-  assert.equal(r.entries, 1)
-  assert.equal(r.truncated, false)
+  f.dir("/root/locked")
+  f.deny("/root/locked")
+  await assert.rejects(walk(f, ops, "/root/a.txt"), /not a directory/)
+  await assert.rejects(walk(f, ops, "/root/missing"), /not a directory/)
+  await assert.rejects(walk(f, ops, "/root/locked"), /permission denied/)
 })
 
 await check("walk: the time budget stops the walk and reports reason `time`", async () => {
@@ -820,6 +860,241 @@ await check("createRemoteFs: writeFile streams the buffer in 32 KiB chunks", asy
   const writes = stub.record.filter((r) => r[0] === "write")
   assert.equal(writes.length, 3)
   assert.equal(stub.wasClosed(), true)
+})
+
+await check("createRemoteFs: readdir reports file-type bits only when the server sends them", async () => {
+  const attrs = (mode, kind) => ({
+    mode,
+    isDirectory: () => kind === "dir",
+    isFile: () => kind === "file",
+    isSymbolicLink: () => kind === "link",
+    size: 3,
+    mtime: 1_700_000_000,
+  })
+  const sftp = {
+    readdir(_p, cb) {
+      cb(undefined, [
+        { filename: "reg", longname: "", attrs: attrs(0o100644, "file") },
+        { filename: "fifo", longname: "", attrs: attrs(0o010644, "fifo") },
+        { filename: "nomode", longname: "", attrs: attrs(undefined, "none") },
+      ])
+    },
+  }
+  const pool = {
+    async exec() { throw new Error("unexpected exec") },
+    async close() {},
+    async withSftp(fn) { return fn(sftp) },
+  } as unknown as SSHPool
+  const list = await createRemoteFs(pool, ops).readdir("/x")
+  assert.equal(list[0].file, true)
+  assert.equal(list[1].file, false)
+  assert.equal("file" in list[2], false, "no S_IFMT bits must not claim a special file")
+})
+
+// ===========================================================================
+// H16 / H17: special files, symlinks, root errors
+// ===========================================================================
+await check("walk: FIFOs/sockets/devices are skipped and counted", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "a")
+  f.special("/root/pipe")
+  const r = await walk(f, ops, "/root")
+  assert.deepEqual(rels(r), ["a.txt"])
+  assert.equal(r.skippedSpecial, 1)
+})
+
+await check("walk: a POSIX symlink to a directory (dir:false) is never traversed", async () => {
+  const f = new FakeFs()
+  f.file("/root/real/inner.ts", "x")
+  f.symlinkTo("/root/loop", "/root")
+  const r = await walk(f, ops, "/root")
+  assert.deepEqual(rels(r), ["loop", "real/inner.ts"])
+  assert.equal(r.files[0].dirent.symlink, true)
+  assert.equal(f.readdirPaths.includes("/root/loop"), false)
+})
+
+await check("walk: a large tree drains its queue completely (no O(n) shift)", async () => {
+  const f = new FakeFs()
+  for (let i = 0; i < 300; i++) f.file(`/root/d${i}/f.ts`, "x")
+  const r = await walk(f, ops, "/root", { concurrency: 8 })
+  assert.equal(r.files.length, 300)
+  assert.equal(r.truncated, false)
+})
+
+await check("search: a FIFO is never opened", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "needle")
+  f.special("/root/pipe")
+  f.hang.add("/root/pipe")
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle" })
+  assert.equal(r.matches.length, 1)
+  assert.equal(r.skippedSpecial, 1)
+  assert.equal(f.readPaths.includes("/root/pipe"), false)
+})
+
+await check("search: a hung read cannot hold the result past maxMillis (+grace)", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "needle")
+  f.file("/root/b.txt", "needle")
+  f.hang.add("/root/a.txt")
+  const started = Date.now()
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle", maxMillis: 100 })
+  const took = Date.now() - started
+  assert.ok(took < 4_000, `search took ${took} ms`)
+  assert.equal(r.truncated, true)
+  assert.equal(r.reason, "time")
+})
+
+await check("search: symlinked files are searched in full, not by link-text size", async () => {
+  const f = new FakeFs()
+  const body = `${"x".repeat(100)}\nneedle at the end\n`
+  f.file("/root/real/target.txt", body)
+  f.symlinkTo("/root/t", "/root/real/target.txt") // link text: 21 bytes
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle", include: "t" })
+  assert.deepEqual(r.matches, [{ path: "/root/t", line: 2, text: "needle at the end" }])
+})
+
+await check("search: dangling, directory and out-of-root symlinks are skipped", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "needle")
+  f.file("/etc/secret", "needle")
+  f.dir("/root/sub")
+  f.symlinkTo("/root/outside", "/etc/secret")
+  f.symlinkTo("/root/dangling", "/root/nope")
+  f.symlinkTo("/root/dirlink", "/root/sub")
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle" })
+  assert.deepEqual(r.matches.map((m) => m.path), ["/root/a.txt"])
+  assert.equal(f.readPaths.includes("/etc/secret"), false)
+})
+
+await check("search: a single-file root is searched directly", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "one\nneedle\n")
+  const r = await searchFiles(f, ops, { root: "/root/a.txt", pattern: "needle" })
+  assert.deepEqual(r.matches, [{ path: "/root/a.txt", line: 2, text: "needle" }])
+  assert.equal(r.truncated, false)
+})
+
+await check("search: a missing or unreadable root is an error, not 'no matches'", async () => {
+  const f = new FakeFs()
+  f.dir("/root/locked")
+  f.deny("/root/locked")
+  await assert.rejects(searchFiles(f, ops, { root: "/root/missing", pattern: "x" }), /not a directory/)
+  await assert.rejects(searchFiles(f, ops, { root: "/root/locked", pattern: "x" }), /permission denied/)
+})
+
+await check("search: a special-file root is rejected clearly", async () => {
+  const f = new FakeFs()
+  f.special("/root/pipe")
+  await assert.rejects(searchFiles(f, ops, { root: "/root/pipe", pattern: "x" }), /not a regular file/)
+})
+
+// ===========================================================================
+// H14: byte-budget refund
+// ===========================================================================
+await check("search: empty files do not exhaust the byte budget", async () => {
+  const f = new FakeFs()
+  for (let i = 0; i < 40; i++) f.file(`/root/e${String(i).padStart(2, "0")}/__init__.py`, "")
+  f.file("/root/z.py", "needle")
+  const r = await searchFiles(f, ops, {
+    root: "/root",
+    pattern: "needle",
+    maxFileSize: 1024 * 1024,
+    maxBytes: 4 * 1024 * 1024,
+  })
+  assert.equal(r.truncated, false, `reason ${r.reason}`)
+  assert.deepEqual(r.matches.map((m) => m.path), ["/root/z.py"])
+  assert.equal(r.scannedFiles, 41)
+})
+
+// ===========================================================================
+// C9: regex worker, timeouts, long lines
+// ===========================================================================
+await check("search: a catastrophic regex is stopped without freezing the main thread", async () => {
+  const f = new FakeFs()
+  f.file("/root/evil.txt", `${"a".repeat(40)}!\n`)
+  let ticks = 0
+  const ticker = setInterval(() => { ticks += 1 }, 20)
+  const started = Date.now()
+  try {
+    await assert.rejects(
+      searchFiles(f, ops, { root: "/root", pattern: "(a+)+$", regexTimeoutMillis: 300 }),
+      (err: Error) => {
+        assert.equal(err.name, "RegexTimeoutError")
+        assert.match(err.message, /catastrophically/)
+        assert.match(err.message, /\/root\/evil\.txt/)
+        return true
+      }
+    )
+  } finally {
+    clearInterval(ticker)
+  }
+  const took = Date.now() - started
+  assert.ok(took < 3_000, `took ${took} ms`)
+  assert.ok(ticks >= 5, `event loop was blocked (only ${ticks} ticks in ${took} ms)`)
+})
+
+await check("search: very long lines are scanned on a bounded prefix and counted", async () => {
+  const f = new FakeFs()
+  const long = `needle${"y".repeat(100_000)}needle2`
+  f.file("/root/min.js", `${long}\nshort needle2\n`)
+  const r = await searchFiles(f, ops, { root: "/root", pattern: "needle2" })
+  assert.deepEqual(r.matches.map((m) => m.line), [2])
+  assert.equal(r.longLines, 1)
+  const r2 = await searchFiles(f, ops, { root: "/root", pattern: "^needle" })
+  assert.equal(r2.matches[0].line, 1)
+  assert.ok(r2.matches[0].text.length <= 4096, `text ${r2.matches[0].text.length}`)
+})
+
+await check("search: an invalid include glob fails before any I/O", async () => {
+  const f = new FakeFs()
+  f.file("/root/a.txt", "x")
+  await assert.rejects(
+    searchFiles(f, ops, { root: "/root", pattern: "x", include: "[z-a]" }),
+    /Invalid glob character range/
+  )
+  assert.deepEqual(f.readdirPaths, [])
+})
+
+// ===========================================================================
+// M10: multiline flags
+// ===========================================================================
+await check("compileSearchPattern: (?s) and \\n are rejected (line-by-line matching)", async () => {
+  assert.throws(() => compileSearchPattern("(?s)a.b"), /one line at a time/)
+  assert.throws(() => compileSearchPattern("foo\\nbar"), /newline/)
+  assert.throws(() => compileSearchPattern("foo\nbar"), /newline/)
+  // An escaped backslash followed by `n` is a literal, not a newline.
+  assert.equal(compileSearchPattern("a\\\\nb").test("a\\nb"), true)
+  // (?m) is harmless per line.
+  assert.equal(compileSearchPattern("(?m)^x$").test("x"), true)
+})
+
+await check("compileSearchPattern: an unknown leading flag gets a clear error", async () => {
+  assert.throws(() => compileSearchPattern("(?x)a b"), /Unsupported inline flag \(\?x\)/)
+  assert.throws(() => compileSearchPattern("(?U)a"), /Unsupported inline flag/)
+})
+
+// ===========================================================================
+// M10: ignore list
+// ===========================================================================
+await check("ignore: walk and tools share one default list", async () => {
+  const { DEFAULT_IGNORE } = await import("../dist/limits.js")
+  const { DEFAULT_WALK_IGNORE } = await import("../dist/remote/walk.js")
+  assert.deepEqual([...DEFAULT_WALK_IGNORE], [...DEFAULT_IGNORE])
+  for (const name of [".hg", ".svn", "out", ".cache", ".turbo"]) {
+    assert.ok(DEFAULT_WALK_IGNORE.includes(name), `${name} missing`)
+  }
+})
+
+await check("ignore: `!name` removes a default and `!*` clears them all", async () => {
+  const { resolveIgnore } = await import("../dist/limits.js")
+  const a = resolveIgnore(["!build", "!dist", "extra"])
+  assert.equal(a.includes("build"), false)
+  assert.equal(a.includes("dist"), false)
+  assert.ok(a.includes("node_modules"))
+  assert.ok(a.includes("extra"))
+  assert.deepEqual(resolveIgnore(["!*", "only"]), ["only"])
+  assert.deepEqual(resolveIgnore(["!*"]), [])
 })
 
 // ===========================================================================

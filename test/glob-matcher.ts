@@ -249,6 +249,65 @@ check("metachars: the compiled regexp is anchored", () => {
 })
 
 // ===========================================================================
+// C9 / M10 regressions
+// ===========================================================================
+check("expandBraces: expansion is capped at 256 alternatives", () => {
+  assert.equal(expandBraces("{a,b}".repeat(8)).length, 256)
+  assert.throws(() => expandBraces("{a,b}".repeat(9)), /more than 256 alternatives/)
+  // 2^25 must fail fast, not allocate 33M strings.
+  const started = Date.now()
+  assert.throws(() => matchGlob("{a,b}".repeat(25), "a"), /more than 256/)
+  assert.ok(Date.now() - started < 1000)
+})
+
+check("expandBraces: nesting depth is capped", () => {
+  assert.deepEqual(expandBraces("{a,{b,{c,d}}}"), ["a", "b", "c", "d"])
+  assert.throws(() => expandBraces(`${"{a,".repeat(9)}b${"}".repeat(9)}`), /nests braces 9 levels/)
+})
+
+check("{id}: a brace group without a comma is literal", () => {
+  assert.deepEqual(expandBraces("{id}.tsx"), ["{id}.tsx"])
+  assert.deepEqual(expandBraces("{id}.{ts,tsx}"), ["{id}.ts", "{id}.tsx"])
+  assert.deepEqual(expandBraces("{x{a,b}}"), ["{xa}", "{xb}"])
+  yes("routes/{id}/page.tsx", "routes/{id}/page.tsx")
+  no("routes/{id}/page.tsx", "routes/id/page.tsx")
+  yes("{...slug}.svelte", "src/{...slug}.svelte")
+})
+
+check("[z-a]: a reversed range is a clear Error, not a SyntaxError", () => {
+  assert.throws(
+    () => globToRegExp("[z-a].ts"),
+    (err) => err instanceof Error && !(err instanceof SyntaxError) && /Invalid glob character range \[z-a\]/.test(err.message)
+  )
+})
+
+check("[.-0]: a range spanning `/` never matches a separator", () => {
+  yes("a[.-0]b", "a.b")
+  yes("a[.-0]b", "a0b")
+  no("x/a[.-0]b", "x/a/b")
+  no("x/a[/]b", "x/a/b")
+  no("x/a[!z]b", "x/a/b")
+})
+
+check("trailing `**/` and `/` match the directory's contents", () => {
+  yes("src/**/", "src/a.ts")
+  yes("src/**/", "src/x/y.ts")
+  yes("src/", "src/x/y.ts")
+  no("src/**/", "lib/a.ts")
+})
+
+check("repeated `**/` and `***` collapse (no catastrophic backtracking)", () => {
+  yes("a/**/**/**/b.ts", "a/b.ts")
+  yes("a/**/**/**/b.ts", "a/x/y/b.ts")
+  yes("***.ts", "x/y.ts")
+  const pattern = `${"**/".repeat(30)}x`
+  const path = `${"d/".repeat(200)}y`
+  const started = Date.now()
+  no(pattern, path)
+  assert.ok(Date.now() - started < 200, `took ${Date.now() - started} ms`)
+})
+
+// ===========================================================================
 // summary
 // ===========================================================================
 console.log("")

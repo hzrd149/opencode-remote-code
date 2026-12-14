@@ -46,6 +46,13 @@ export interface RemoteDirent {
   /** Directory bit from the *listing* (i.e. lstat semantics: a symlink to a dir is not `dir`). */
   dir: boolean
   symlink: boolean
+  /**
+   * Regular-file bit from the listing. `false` together with `dir: false` and
+   * `symlink: false` means a FIFO, socket or device — opening one over SFTP can
+   * block forever, so traversal skips it. `undefined` when the server reported
+   * no file-type bits (treated as a regular file).
+   */
+  file?: boolean
   size: number
   /** Milliseconds since the Unix epoch. */
   mtime: number
@@ -372,6 +379,10 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFs {
   const stat = (p: string): Promise<RemoteStat | null> => statInternal(p, true)
   const lstat = (p: string): Promise<RemoteStat | null> => statInternal(p, false)
 
+  /** Only trust `isFile()` when the server actually sent `S_IFMT` bits. */
+  const hasFileType = (mode: unknown): boolean =>
+    typeof mode === "number" && (mode & 0o170000) !== 0
+
   const readdir = async (p: string): Promise<RemoteDirent[]> => {
     const wire = ops.toSftp(p)
     let list: FileEntryWithStats[]
@@ -391,6 +402,7 @@ export function createRemoteFs(sshPool: SSHPool, ops: RemotePathOps): RemoteFs {
         // reported as a symlink, not as a directory. `walk` relies on that.
         dir: entry.attrs.isDirectory(),
         symlink: entry.attrs.isSymbolicLink(),
+        ...(hasFileType(entry.attrs.mode) ? { file: entry.attrs.isFile() } : {}),
         size: entry.attrs.size,
         mtime: toMillis(entry.attrs.mtime),
       })
