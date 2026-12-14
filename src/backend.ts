@@ -85,7 +85,10 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         pathOps: detected.pathOps,
         pwsh: detected.pwshAvailable,
         shell: detected.shell,
+        ...(detected.loginShell === undefined ? {} : { loginShell: detected.loginShell }),
         tempDir: detected.tempDir,
+        tempDirFallbacks: detected.tempDirFallbacks,
+        codePages: detected.codePages,
         deps: {
           upload: async (remotePath, content) => {
             await remoteFs.writeFile(remotePath, Buffer.from(content, "utf8"))

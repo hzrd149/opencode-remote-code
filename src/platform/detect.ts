@@ -10,13 +10,17 @@
  * "is this Windows?" and "what is the login default directory?" at once.
  * Win32-OpenSSH answers `/C:/Users/zhouxiaokang`; a POSIX box answers `/home/x`.
  */
-import { createPathOps, type PlatformKind, type RemotePathOps } from "./path.js"
+import { createPathOps, resolveRemoteInput, type PlatformKind, type RemotePathOps } from "./path.js"
 import type { ExecResult } from "./dialect.js"
 
 export interface DetectProbe {
   /** SFTP realpath of "." on the remote. */
   realpath(p: string): Promise<string>
-  /** Raw exec through the remote default shell (used only for `where.exe pwsh`). */
+  /**
+   * Raw exec through the remote default shell. Used for one probe: `echo $SHELL`
+   * on POSIX, and an `-EncodedCommand` PowerShell probe (pwsh, %TEMP%, code
+   * pages) on Windows. Failures are tolerated.
+   */
   exec(command: string, opts?: { timeout?: number }): Promise<ExecResult>
 }
 
@@ -34,15 +38,64 @@ export interface DetectResult {
   home: string
   /** Canonical absolute remote workdir (options.workdir expanded/resolved, else home). */
   workdir: string
-  /** Scratch dir remote-side, windows: "<home>/AppData/Local/Temp", posix: "/tmp". */
+  /** Scratch dir remote-side, windows: the probed `%TEMP%` (else "<home>/AppData/Local/Temp"), posix: "/tmp". */
   tempDir: string
-  /** "bash" | "sh" | "powershell.exe" | "pwsh.exe" etc. */
+  /** Windows: staging dirs to try when `tempDir` is unusable ("<home>/AppData/Local/Temp", "<home>"). */
+  tempDirFallbacks: string[]
+  /** "bash" | "zsh" | "sh" | "powershell.exe" | "pwsh.exe" etc. (explicit options.shell wins). */
   shell: string
+  /** POSIX: the login shell reported by `$SHELL` (e.g. "/bin/zsh"), when the probe answered. */
+  loginShell?: string
+  /** Windows: OEM then ANSI code page from the registry, for decoding non-UTF-8 native output. */
+  codePages: number[]
   pwshAvailable: boolean
 }
 
-/** Win32-OpenSSH reports "/C:/Users/x"; a POSIX host never matches this. */
-const WINDOWS_REALPATH_RE = /^\/[A-Za-z]:(\/|$)/
+/**
+ * Win32-OpenSSH reports "/C:/Users/x" (some builds "C:/Users/x", "C:\\Users\\x"
+ * or a bare drive root "C:\\"). Cygwin/MSYS2 sshd answers "/c/Users/x" or
+ * "/cygdrive/c/...": those hosts run a POSIX shell and are POSIX on purpose.
+ */
+export function isWindowsRealpath(raw: string): boolean {
+  let p = raw.replace(/\\/g, "/")
+  if (p.startsWith("//?/") || p.startsWith("//./")) p = p.slice(4)
+  return /^\/?[A-Za-z]:(\/|$)/.test(p)
+}
+
+/**
+ * Windows probe, run as `powershell.exe -EncodedCommand` so it works whether
+ * the OpenSSH default shell is cmd.exe or PowerShell. Prints `key=value` lines.
+ */
+const WINDOWS_PROBE = [
+  "$ProgressPreference='SilentlyContinue'",
+  "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+  "$c=Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1",
+  "'pwsh=' + $(if ($c) { $c.Path } else { '' })",
+  "'temp=' + $env:TEMP",
+  "$n=Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage' -ErrorAction SilentlyContinue",
+  "'oemcp=' + $n.OEMCP",
+  "'acp=' + $n.ACP",
+].join("\n")
+
+export const WINDOWS_PROBE_COMMAND =
+  "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+  Buffer.from(WINDOWS_PROBE, "utf16le").toString("base64")
+
+/** `echo $SHELL` parses in sh, bash, zsh, fish, csh and tcsh alike. */
+export const POSIX_PROBE_COMMAND = "echo $SHELL"
+
+function parseProbe(stdout: string): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^(pwsh|temp|oemcp|acp)=(.*)$/.exec(line.trim())
+    if (m) out.set(m[1] as string, (m[2] as string).trim())
+  }
+  return out
+}
+
+function runProbe(probe: DetectProbe, command: string, timeout?: number): Promise<ExecResult> {
+  return Promise.resolve(timeout === undefined ? probe.exec(command) : probe.exec(command, { timeout }))
+}
 
 const POSIX_DEFAULT_HOME = "/"
 
@@ -71,7 +124,7 @@ export async function detectRemote(probe: DetectProbe, opts: DetectOptions = {})
   if (explicit) {
     kind = requested as PlatformKind
   } else {
-    kind = rawHome !== null && WINDOWS_REALPATH_RE.test(rawHome) ? "windows" : "posix"
+    kind = rawHome !== null && isWindowsRealpath(rawHome) ? "windows" : "posix"
   }
 
   const pathOps = createPathOps(kind)
@@ -89,20 +142,47 @@ export async function detectRemote(probe: DetectProbe, opts: DetectOptions = {})
     )
   }
 
-  // ---- 4. PowerShell discovery (windows only) --------------------------
+  // ---- 4. one shell probe ------------------------------------------------
   let pwshAvailable = false
+  let loginShell: string | undefined
+  let probedTemp: string | undefined
+  const codePages: number[] = []
   if (kind === "windows") {
     try {
-      // `where` alone would hit the `Where-Object` alias inside PowerShell, so
-      // the executable name must be spelled out with `.exe`.
-      const res = await Promise.resolve(
-        opts.timeout === undefined
-          ? probe.exec("where.exe pwsh")
-          : probe.exec("where.exe pwsh", { timeout: opts.timeout })
-      )
-      pwshAvailable = res.exitCode === 0 && res.stdout.trim() !== ""
+      const res = await runProbe(probe, WINDOWS_PROBE_COMMAND, opts.timeout)
+      const values = parseProbe(res.stdout)
+      pwshAvailable = (values.get("pwsh") ?? "") !== ""
+      const temp = values.get("temp") ?? ""
+      if (temp !== "" && pathOps.isAbsolute(temp)) probedTemp = pathOps.normalize(temp)
+      for (const key of ["oemcp", "acp"]) {
+        const cp = Number(values.get(key))
+        if (Number.isInteger(cp) && cp > 0 && !codePages.includes(cp)) codePages.push(cp)
+      }
     } catch {
-      pwshAvailable = false
+      // Probe failed: default temp dir, UTF-8-only decoding.
+    }
+    if (!pwshAvailable && codePages.length === 0 && probedTemp === undefined) {
+      // The PowerShell probe produced nothing (no powershell.exe on PATH?): fall
+      // back to the plain pwsh lookup. `where` alone would hit the `Where-Object`
+      // alias inside PowerShell, so the executable name is spelled out.
+      try {
+        const res = await runProbe(probe, "where.exe pwsh", opts.timeout)
+        pwshAvailable = res.exitCode === 0 && res.stdout.trim() !== ""
+      } catch {
+        pwshAvailable = false
+      }
+    }
+  } else {
+    try {
+      const res = await runProbe(probe, POSIX_PROBE_COMMAND, opts.timeout)
+      // Last absolute-path line: profile scripts may print banners before it.
+      const lines = res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^\/\S*$/.test(l))
+      if (res.exitCode === 0 && lines.length > 0) loginShell = lines[lines.length - 1]
+    } catch {
+      // Probe failed: the dialect reports the shell as "sh".
     }
   }
 
@@ -114,47 +194,48 @@ export async function detectRemote(probe: DetectProbe, opts: DetectOptions = {})
         ? pwshAvailable
           ? "pwsh.exe"
           : "powershell.exe"
-        : "bash"
+        : loginShell !== undefined
+          ? (loginShell.split("/").pop() as string)
+          : "sh"
 
   // ---- 6. workdir -------------------------------------------------------
+  // "~" / "~/proj" expand against home, relative paths resolve against home, and
+  // the ambiguous Windows shapes ("C:foo", "C:", "/Users/x", "//server") are
+  // rejected instead of guessed (see resolveRemoteInput).
   let workdir: string
   if (opts.workdir && opts.workdir !== "") {
-    let w = opts.workdir
-    if (w === "~" || w.startsWith("~/") || w.startsWith("~\\")) {
-      // "~" / "~/proj" -> home + "/proj" (home never ends with a separator)
-      w = `${home}${w.slice(1)}`
-    }
-    if (kind === "windows") {
-      // Reject the two ambiguous Windows shapes instead of silently guessing:
-      // "/Users/x" means "root of whatever drive we are on" and "C:foo" means
-      // "foo relative to the current directory of drive C".
-      const slashed = w.replace(/\\/g, "/")
-      const driveRelative = /^[A-Za-z]:/.test(slashed) && !/^[A-Za-z]:\//.test(slashed)
-      const driveLessAbsolute = slashed.startsWith("/") && !slashed.startsWith("//")
-      if (driveRelative || driveLessAbsolute) {
-        throw new Error(
-          `workdir "${opts.workdir}" is not an absolute Windows path: a drive letter is required ` +
-            `(e.g. "C:/Users/me/project"). Drive-relative ("C:foo") and drive-less ("/Users/x") ` +
-            `forms are not supported because their meaning depends on the shell's current drive.`
-        )
-      }
-    }
-    // Plain relative paths ("proj", "src/app") are resolved against the login home.
-    if (!pathOps.isAbsolute(w)) {
-      w = pathOps.join(home, w)
-    }
-    workdir = pathOps.normalize(w)
-    if (kind === "windows" && !pathOps.isAbsolute(workdir)) {
-      throw new Error(
-        `workdir "${opts.workdir}" resolved to "${workdir}", which is not an absolute Windows path.`
-      )
+    try {
+      workdir = resolveRemoteInput(pathOps, opts.workdir, { base: home, home })
+    } catch (err) {
+      throw new Error(`workdir: ${(err as Error).message}`)
     }
   } else {
     workdir = home
   }
 
   // ---- 7. scratch dir ---------------------------------------------------
-  const tempDir = kind === "windows" ? pathOps.normalize(pathOps.join(home, "AppData/Local/Temp")) : "/tmp"
+  let tempDir = "/tmp"
+  const tempDirFallbacks: string[] = []
+  if (kind === "windows") {
+    const profileTemp = pathOps.join(home, "AppData/Local/Temp")
+    tempDir = probedTemp ?? profileTemp
+    for (const dir of [profileTemp, home]) {
+      if (!pathOps.equals(dir, tempDir) && !tempDirFallbacks.some((d) => pathOps.equals(d, dir))) {
+        tempDirFallbacks.push(dir)
+      }
+    }
+  }
 
-  return { kind, pathOps, home, workdir, tempDir, shell, pwshAvailable }
+  return {
+    kind,
+    pathOps,
+    home,
+    workdir,
+    tempDir,
+    tempDirFallbacks,
+    shell,
+    ...(loginShell === undefined ? {} : { loginShell }),
+    codePages,
+    pwshAvailable,
+  }
 }

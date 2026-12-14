@@ -2,7 +2,7 @@
  * run-tests.ts — single entry point for the local end-to-end harness.
  *
  *   1. runs the standalone unit suites as child processes (fast ones first):
- *        test/remote-path.ts, test/dialect.ts, test/glob-matcher.ts,
+ *        test/remote-path.ts, test/dialect.ts, test/detect.ts, test/glob-matcher.ts,
  *        test/remote-walk.ts, test/path-mapper.ts, test/plugin-entry.ts
  *      and the slow one, test/ssh-pool-lifecycle.ts (skipped with --skip-slow)
  *   2. for every requested remote dialect (posix and/or windows):
@@ -121,6 +121,7 @@ const UNIT_SUITES = [
   { script: "system-prompt.ts", label: "remote context suite", slow: false },
   { script: "remote-path.ts", label: "remote path suite", slow: false },
   { script: "dialect.ts", label: "dialect suite", slow: false },
+  { script: "detect.ts", label: "platform detection suite", slow: false },
   { script: "glob-matcher.ts", label: "glob matcher suite", slow: false },
   { script: "remote-walk.ts", label: "remote walk suite", slow: false },
   { script: "config-activate.ts", label: "config / activateIn suite", slow: false },
