@@ -4,20 +4,18 @@
  * V2 detected the remote type with a shell `test`/`ls -1pA` triple and sniffed
  * binaries with `file`, `dd` and `od` — all POSIX-only. V3 asks SFTP instead:
  *
- *   ctx.fs.stat(p)                -> missing / directory / file
+ *   ctx.fs.stat(p)                -> missing / directory / file / special file
  *   ctx.fs.readdir(p)             -> directory listing (`ls -1pA` replacement)
  *   ctx.fs.readdir(parent)        -> "did you mean" suggestions for a typo
- *   ctx.fs.readPrefix(p, 8 KiB)   -> NUL byte sniff (binary detection)
- *   ctx.sync.ensureLocal(p)       -> pull one file into the local mirror
- *   fs.readFile(localPath)        -> the bytes actually rendered
+ *   ctx.fs.readStream(p, …)       -> the bytes actually rendered
  *
- * The file itself is still read from the LOCAL mirror, not from the SFTP buffer:
- * that is what keeps `read`/`write`/`edit`/`patch` looking at the same bytes, and
- * it is the behaviour the existing BOM/e2e tests pin down (`ignoreBOM: true`
- * keeps a UTF-8 BOM as a printable character instead of silently dropping it).
+ * The file is streamed straight from SFTP and decoded incrementally: reading
+ * stops as soon as `offset + limit` lines (plus one, to know whether there is
+ * more) or the 50 KB output cap are reached, so `read(offset=1, limit=50)` of
+ * a 500 MB log transfers a few 32 KiB chunks, not the whole file. The NUL-byte
+ * binary sniff runs on the first chunk of the same stream. `ignoreBOM: true`
+ * keeps a UTF-8 BOM as a printable character instead of silently dropping it.
  */
-import fs from "node:fs/promises"
-
 import { isBinaryExtension } from "../remote/search.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
 import { authorize, locate } from "./authorize.js"
@@ -120,61 +118,37 @@ export function createReadTool(ctx: RemoteToolContext): RemoteToolDefinition {
         )
       }
 
-      const prefix = await ctx.fs.readPrefix(p, SNIFF_BYTES)
-      if (prefix.includes(0)) {
+      if (!stat.file) {
+        throw new Error(
+          `Cannot read ${p}: not a regular file (FIFO, socket or device). Use the shell tool to inspect it if needed.`
+        )
+      }
+
+      const window = await readLineWindow(ctx, p, offset, limit)
+      if (window.binary) {
         throw new Error(
           `Cannot read binary file: ${p}\n\nReason: NUL byte in the first ${SNIFF_BYTES} bytes. Use the shell tool to inspect it if needed.`
         )
       }
 
-      // ---- text: pull the single file into the mirror, read it locally ---
-      const localPath = await ctx.sync.ensureLocal(p)
-      const buf = await fs.readFile(localPath)
-      // ignoreBOM: true preserves the BOM as a regular character in the output
-      // (false consumes it, which is what the editing tools do instead).
-      const content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(buf)
-      const lines = content.split("\n")
-
-      // Offset validation
-      if (offset > lines.length && lines.length > 0) {
-        throw new Error(`Offset ${args.offset} is out of range (file has ${lines.length} lines)`)
+      // Offset validation (only decidable once the whole file has been seen).
+      if (window.total !== undefined && offset > window.total && window.total > 0) {
+        throw new Error(`Offset ${args.offset} is out of range (file has ${window.total} lines)`)
       }
 
       const start = offset
-      let bytes = 0
-      const out: string[] = []
-      let cut = false
-      let more = false
-
-      for (let i = start; i < lines.length; i++) {
-        if (out.length >= limit) {
-          more = true
-          break
-        }
-        let line = lines[i] as string
-        // Line length truncation
-        if (line.length > MAX_LINE_LENGTH) {
-          line = `${line.substring(0, MAX_LINE_LENGTH)} ... (line truncated)`
-        }
-        const size = Buffer.byteLength(line, "utf-8") + (out.length > 0 ? 1 : 0)
-        if (bytes + size > MAX_BYTES) {
-          cut = true
-          more = true
-          break
-        }
-        out.push(line)
-        bytes += size
-      }
-
+      const out = window.lines
       let output = [`<path>${p}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
       output += out.map((line, i) => `${i + start + 1}: ${line}`).join("\n")
       const last = start + out.length
-      if (cut) {
+      const more = window.more || window.cut
+      if (window.cut) {
         output += `\n\n(Output capped at ${MAX_BYTES / 1024} KB. Showing lines ${start + 1}-${last}. Use offset=${last + 1} to continue.)`
-      } else if (more) {
-        output += `\n\n(Showing lines ${start + 1}-${last} of ${lines.length}. Use offset=${last + 1} to continue.)`
+      } else if (window.more) {
+        const of = window.total !== undefined ? ` of ${window.total}` : ""
+        output += `\n\n(Showing lines ${start + 1}-${last}${of}. Use offset=${last + 1} to continue.)`
       } else {
-        output += `\n\n(End of file - total ${lines.length} lines)`
+        output += `\n\n(End of file - total ${window.total ?? last} lines)`
       }
       output += "\n</content>"
 
@@ -183,11 +157,125 @@ export function createReadTool(ctx: RemoteToolContext): RemoteToolDefinition {
         metadata: {
           title: p,
           preview: out.slice(0, 20).join("\n"),
-          truncated: more || cut,
+          truncated: more,
         },
       }
     },
   }
+}
+
+interface LineWindow {
+  /** Rendered lines `[offset, offset + limit)`, each already length-capped. */
+  lines: string[]
+  /** Lines exist past the window. */
+  more: boolean
+  /** The output byte cap stopped the window early. */
+  cut: boolean
+  /** Total line count, known only when the stream reached EOF. */
+  total?: number
+  /** NUL byte in the first `SNIFF_BYTES` bytes: nothing was rendered. */
+  binary: boolean
+}
+
+/**
+ * Stream the file and collect the requested line window, stopping early.
+ *
+ * Lines are split on `"\n"` exactly like `content.split("\n")` would (a
+ * trailing newline yields a final empty line, `\r` stays on CRLF lines), so
+ * the output is identical to decoding the whole file, minus the transfer.
+ * A single enormous line is never accumulated: only its first
+ * `MAX_LINE_LENGTH + 1` characters are kept.
+ */
+async function readLineWindow(
+  ctx: RemoteToolContext,
+  p: string,
+  offset: number,
+  limit: number
+): Promise<LineWindow> {
+  const fresh = () => ({
+    decoder: new TextDecoder("utf-8", { ignoreBOM: true }),
+    /** Unterminated tail of the current line (capped). */
+    carry: "",
+    /** `carry` was cut at `MAX_LINE_LENGTH + 1` characters. */
+    carryLong: false,
+    /** Index of the next complete line. */
+    lineNo: 0,
+    /** Output bytes collected so far. */
+    bytes: 0,
+    /** Bytes checked for NUL so far. */
+    sniffed: 0,
+    stopped: false,
+    win: { lines: [] as string[], more: false, cut: false, binary: false } as LineWindow,
+  })
+  let st = fresh()
+
+  /** One complete line (index `lineNo`). Returns false to stop reading. */
+  const take = (raw: string, long: boolean): boolean => {
+    const index = st.lineNo++
+    if (index < offset) return true
+    const win = st.win
+    if (win.lines.length >= limit) {
+      win.more = true
+      return false
+    }
+    const line =
+      long || raw.length > MAX_LINE_LENGTH ? `${raw.substring(0, MAX_LINE_LENGTH)} ... (line truncated)` : raw
+    const size = Buffer.byteLength(line, "utf-8") + (win.lines.length > 0 ? 1 : 0)
+    if (st.bytes + size > MAX_BYTES) {
+      win.cut = true
+      win.more = true
+      return false
+    }
+    win.lines.push(line)
+    st.bytes += size
+    return true
+  }
+
+  const feed = (text: string): boolean => {
+    let from = 0
+    for (;;) {
+      const nl = text.indexOf("\n", from)
+      if (nl === -1) break
+      const raw = st.carry + text.slice(from, nl)
+      const long = st.carryLong
+      st.carry = ""
+      st.carryLong = false
+      if (!take(raw, long)) return false
+      from = nl + 1
+    }
+    st.carry += text.slice(from)
+    if (st.carry.length > MAX_LINE_LENGTH + 1) {
+      st.carry = st.carry.slice(0, MAX_LINE_LENGTH + 1)
+      st.carryLong = true
+    }
+    return true
+  }
+
+  const result = await ctx.fs.readStream(p, (chunk, position) => {
+    if (position === 0) st = fresh() // a transport retry restarts the stream
+    if (st.sniffed < SNIFF_BYTES) {
+      const head = chunk.subarray(0, SNIFF_BYTES - st.sniffed)
+      st.sniffed += head.length
+      if (head.includes(0)) {
+        st.win.binary = true
+        return false
+      }
+    }
+    if (!feed(st.decoder.decode(chunk, { stream: true }))) {
+      st.stopped = true
+      return false
+    }
+    return true
+  })
+
+  const win = st.win
+  if (win.binary) return win
+  if (result.eof && !st.stopped) {
+    // Flush the decoder; the final segment is a line even when empty.
+    if (feed(st.decoder.decode())) take(st.carry, st.carryLong)
+    if (!win.more) win.total = st.lineNo
+  }
+  return win
 }
 
 /**

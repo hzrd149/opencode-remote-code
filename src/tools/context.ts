@@ -7,14 +7,13 @@
  * a Windows or a POSIX remote: `ops` carries the path semantics and `dialect`
  * carries the shell semantics.
  */
-import type { RemotePathOps } from "../platform/path.js"
+import { resolveRemoteInput, type RemotePathOps } from "../platform/path.js"
 import type { RemoteDialect } from "../platform/dialect.js"
-import type { RemoteFs } from "../remote/fs.js"
-import type { PathMapper } from "../mirror/path-mapper.js"
-import type { SyncEngine } from "../mirror/sync.js"
+import type { RemoteFileFs } from "../remote/fs.js"
 import type { SSHPool } from "../ssh-pool.js"
 import type { ToolLimits } from "../limits.js"
 import type { PermissionGateway } from "../v2-bridge.js"
+import type { PathLocks } from "./locks.js"
 
 export interface RemoteToolContext {
   /** SSH command pool — only `shell` uses it (all other tools go through `fs`). */
@@ -23,14 +22,14 @@ export interface RemoteToolContext {
   ops: RemotePathOps
   /** Canonical remote workdir (the workspace root). */
   remoteRoot: string
+  /** Canonical login home, for `~` / `~/...` expansion. */
+  home?: string
   /** Shell semantics — only `shell` uses it. */
   dialect: RemoteDialect
-  /** SFTP-backed remote filesystem. */
-  fs: RemoteFs
-  /** Remote path <-> local mirror path. */
-  mapper: PathMapper
-  /** Per-file mirror synchronisation. */
-  sync: SyncEngine
+  /** SFTP-backed remote filesystem (direct, in memory: there is no local mirror). */
+  fs: RemoteFileFs
+  /** Per-canonical-path read-modify-write locks shared by write/edit/patch. */
+  locks: PathLocks
   permission: PermissionGateway
   limits: ToolLimits
   ignore: string[]
@@ -41,29 +40,25 @@ export interface RemoteToolContext {
 /**
  * Turn a model-supplied path into a canonical absolute remote path.
  *
- * Relative input is resolved against the workspace root (models routinely pass
- * `src/main.ts`), and anything that is still not absolute is rejected loudly
- * rather than being silently mapped somewhere unexpected.
+ * `~` and `~/...` expand to the login home; relative input is resolved against
+ * `base` (default: the workspace root — models routinely pass `src/main.ts`).
+ * Windows drive-relative (`C:foo`, bare `C:`), drive-less rooted (`/Users/x`)
+ * and share-less UNC paths are rejected loudly instead of being silently
+ * joined somewhere unexpected (`resolveRemoteInput`).
  */
 export function resolveRemotePath(
-  ctx: Pick<RemoteToolContext, "ops" | "remoteRoot">,
+  ctx: Pick<RemoteToolContext, "ops" | "remoteRoot"> & { home?: string },
   input: string,
   base?: string
 ): string {
-  if (typeof input !== "string" || input.trim() === "") {
-    throw new Error("Remote Code: an absolute remote path is required")
+  try {
+    return resolveRemoteInput(ctx.ops, input, {
+      base: base ?? ctx.remoteRoot,
+      ...(ctx.home !== undefined ? { home: ctx.home } : {}),
+    })
+  } catch (err) {
+    throw new Error(`Remote Code: ${err instanceof Error ? err.message : String(err)}`)
   }
-  const normalized = ctx.ops.normalize(input)
-  if (ctx.ops.isAbsolute(normalized)) return normalized
-
-  const root = base ? ctx.ops.normalize(base) : ctx.ops.normalize(ctx.remoteRoot)
-  const joined = ctx.ops.normalize(ctx.ops.join(root, normalized))
-  if (!ctx.ops.isAbsolute(joined)) {
-    throw new Error(
-      `Remote Code: path "${input}" is not absolute and could not be resolved against "${root}"`
-    )
-  }
-  return joined
 }
 
 /**

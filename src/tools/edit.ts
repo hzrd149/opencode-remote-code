@@ -1,47 +1,22 @@
 /**
- * `edit` — precise string replacement inside one remote file, via the local mirror.
+ * `edit` — precise string replacement inside one remote file, directly over SFTP.
  *
- * Remote plumbing: `resolveRemotePath()` for the path,
- * `ctx.sync.ensureLocal()` for the single-file pull and `ctx.sync.commit()` for
- * the single-file push (V2 transferred every tracked file in both directions).
- * The line-ending helpers now live in `./text.js` and are shared with
- * `write`/`patch`: the original content's ending is detected and the result is
- * written back with it, so a CRLF file stays CRLF.
- *
- * The per-file lock is kept: it serialises concurrent `edit` calls on the same
- * mirror file (the SyncEngine only serialises its own SFTP calls).
+ * Under the shared per-path lock (`ctx.locks`, also taken by `write` and
+ * `patch`) the file is read into memory, the replacement is applied, the
+ * permission prompt shows the diff, and the result is written back atomically
+ * (`RemoteFs.writeFile`). The original content's line ending is detected and the
+ * result is written back with it, so a CRLF file stays CRLF; a BOM survives.
  */
-import fs from "node:fs/promises"
-
 import { createTwoFilesPatch, diffLines } from "diff"
 
-import { readFileWithBom, joinBom, splitBom } from "../bom.js"
+import { splitBom } from "../bom.js"
 import { trimDiff } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
 import { assertAction, authorizeExternal, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
+import { readExistingText, writeText } from "./file-io.js"
+import { lockKey } from "./locks.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
-
-// ========================================================================
-// Per-file edit locks
-// ========================================================================
-const fileLocks = new Map<string, Promise<void>>()
-
-async function withFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-  const previous = fileLocks.get(filePath)
-  const current = (async () => {
-    if (previous) await previous
-    return fn()
-  })()
-  fileLocks.set(filePath, current.then(() => {}, () => {}))
-  try {
-    return await current
-  } finally {
-    if (fileLocks.get(filePath) === current) {
-      fileLocks.delete(filePath)
-    }
-  }
-}
 
 // ========================================================================
 // Line ending helpers live in ./text.js (shared with write / patch)
@@ -435,33 +410,14 @@ export function createEditTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const target = await locate(ctx, remotePath, "file")
       await authorizeExternal(ctx, identity, [target])
 
-      // Lock key. `ensureLocal()` returns the same path (it maps through
-      // `PathMapper.toLocal`, including any long-path prefix).
-      const lockKey = ctx.mapper.toLocal(remotePath)
-
-      return withFileLock(lockKey, async () => {
-        // `ensureLocal()` materialises an *empty* local file when the remote file
-        // is missing, so existence has to be asked of the remote side.
-        const stat = await ctx.fs.stat(remotePath)
-        if (stat && stat.dir) {
-          throw new Error(`Remote Code: ${remotePath} is a directory, not a file`)
-        }
-        const existed = stat !== null
+      return ctx.locks.run([lockKey(ctx.ops, target.canonical)], async () => {
+        const current = await readExistingText(ctx, remotePath)
+        const existed = current !== null
         if (!existed && args.oldString !== "") {
           throw new Error(`File ${remotePath} not found`)
         }
-
-        const localPath = await ctx.sync.ensureLocal(remotePath)
-
-        let content = ""
-        let bom = false
-        if (existed) {
-          try {
-            const existing = await readFileWithBom(fs, localPath)
-            content = existing.text
-            bom = existing.bom
-          } catch {}
-        }
+        const content = current?.text ?? ""
+        const bom = current?.bom ?? false
 
         // Keep the file's own line ending (CRLF stays CRLF).
         const ending = detectLineEnding(content)
@@ -482,11 +438,7 @@ export function createEditTool(ctx: RemoteToolContext): RemoteToolDefinition {
         })
 
         const next = splitBom(result)
-        const desiredBom = bom || next.bom
-        await fs.writeFile(localPath, joinBom(result, desiredBom), "utf-8")
-
-        // Push just this file
-        await ctx.sync.commit(remotePath)
+        await writeText(ctx, remotePath, next.text, bom || next.bom, !existed)
 
         const stats = countDiffStats(content, result)
 

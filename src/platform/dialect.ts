@@ -27,6 +27,8 @@ export interface StagedScript {
   command: string
   /** Must be awaited after the command ran (temp script cleanup). */
   cleanup?: () => Promise<void>
+  /** Bytes to pipe to the command's stdin (e.g. a script too long for the command line). */
+  stdin?: string
 }
 
 export interface DialectDeps {

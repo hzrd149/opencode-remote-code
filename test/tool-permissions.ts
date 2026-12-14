@@ -3,7 +3,7 @@
  *
  * Runs every tool against an in-memory RemoteFs (with symlinks), a recording
  * `permission.assert` (through the real `createPermissionGateway`) and fake
- * pool / dialect / mirror objects, so no SSH server is needed.
+ * pool / dialect objects, so no SSH server is needed.
  *
  *   pnpm run build && NODE_OPTIONS=--no-webstorage npx tsx test/tool-permissions.ts
  *
@@ -11,10 +11,6 @@
  */
 
 import assert from "node:assert/strict"
-import fs from "node:fs/promises"
-import path from "node:path"
-import { fileURLToPath } from "node:url"
-
 import { createPermissionGateway } from "../dist/v2-bridge.js"
 import { locate } from "../dist/tools/authorize.js"
 import { createShellTool } from "../dist/tools/shell.js"
@@ -26,9 +22,7 @@ import { createGlobTool } from "../dist/tools/glob.js"
 import { createGrepTool } from "../dist/tools/grep.js"
 import { posixPathOps, windowsPathOps } from "../dist/platform/path.js"
 import { DEFAULT_TOOL_LIMITS } from "../dist/limits.js"
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const TMP = path.join(HERE, "tmp", "tool-permissions")
+import { PathLocks } from "../dist/tools/locks.js"
 
 const ROOT = "/home/u/proj"
 const CALL = { sessionID: "ses_test", messageID: "msg_test", id: "call_test", agent: "plan" }
@@ -39,7 +33,7 @@ const CALL = { sessionID: "ses_test", messageID: "msg_test", id: "call_test", ag
 
 type Node = { type: "dir" } | { type: "file"; data: Buffer } | { type: "link"; target: string }
 
-function createFakeFs(ops = posixPathOps) {
+function createFakeFs(ops = posixPathOps, effects: string[] = []) {
   const nodes = new Map<string, Node>()
   const dir = (p: string) => {
     for (let cur = ops.normalize(p); ; cur = ops.dirname(cur)) {
@@ -83,12 +77,18 @@ function createFakeFs(ops = posixPathOps) {
     async stat(p: string) {
       const node = get(p)
       if (!node) return null
-      return { dir: node.type === "dir", size: node.type === "file" ? node.data.length : 0, mtime: 0 }
+      return {
+        dir: node.type === "dir",
+        file: node.type === "file",
+        symlink: false,
+        size: node.type === "file" ? node.data.length : 0,
+        mtime: 0,
+      }
     },
     async lstat(p: string) {
       const node = nodes.get(ops.normalize(p))
       if (!node) return null
-      return { dir: node.type === "dir", size: 0, mtime: 0 }
+      return { dir: node.type === "dir", file: node.type === "file", symlink: node.type === "link", size: 0, mtime: 0 }
     },
     async readdir(p: string) {
       const real = realpath(p)
@@ -108,20 +108,36 @@ function createFakeFs(ops = posixPathOps) {
       return node.data.subarray(0, bytes)
     },
     async readFile(p: string) {
+      effects.push(`readFile:${p}`)
       const node = get(p)
       if (!node || node.type !== "file") throw enoent(p)
       return node.data
     },
+    async readStream(p: string, onChunk: (chunk: Buffer, offset: number) => boolean | void) {
+      effects.push(`readStream:${p}`)
+      const node = get(p)
+      if (!node || node.type !== "file") throw enoent(p)
+      if (node.data.length > 0) onChunk(node.data, 0)
+      return { bytes: node.data.length, eof: true }
+    },
     async writeFile(p: string, data: Buffer) {
-      nodes.set(ops.normalize(p), { type: "file", data })
+      effects.push(`writeFile:${p}`)
+      // Write through symlinks, like the real RemoteFs.
+      let target = ops.normalize(p)
+      try {
+        target = realpath(p)
+      } catch {}
+      nodes.set(target, { type: "file", data })
     },
     async mkdirp(p: string) {
       dir(p)
     },
     async unlink(p: string) {
+      effects.push(`unlink:${p}`)
       nodes.delete(ops.normalize(p))
     },
     async rename(from: string, to: string) {
+      effects.push(`rename:${from}->${to}`)
       const node = nodes.get(ops.normalize(from))
       if (node) nodes.set(ops.normalize(to), node)
       nodes.delete(ops.normalize(from))
@@ -137,7 +153,8 @@ function createFakeFs(ops = posixPathOps) {
 type Policy = (input: { action: string; resources: readonly string[] }) => "allow" | "deny"
 
 function setup(policy: Policy = () => "allow") {
-  const fake = createFakeFs()
+  const effects: string[] = []
+  const fake = createFakeFs(posixPathOps, effects)
   fake.dir(ROOT)
   fake.file(`${ROOT}/src/a.ts`, "export const a = 1\n")
   fake.file(`${ROOT}/.env`, "SECRET=1\n")
@@ -149,7 +166,6 @@ function setup(policy: Policy = () => "allow") {
   fake.dir("/tmp")
 
   const asserts: any[] = []
-  const effects: string[] = []
   const domain = {
     async assert(input: any) {
       asserts.push(input)
@@ -159,7 +175,6 @@ function setup(policy: Policy = () => "allow") {
     },
   }
 
-  const local = (p: string) => path.join(TMP, "mirror", p.replace(/^\/+/, ""))
   const ctx = {
     ops: posixPathOps,
     remoteRoot: ROOT,
@@ -182,30 +197,7 @@ function setup(policy: Policy = () => "allow") {
       },
       decode: (buf: Buffer) => buf.toString("utf8"),
     },
-    mapper: {
-      toLocal: local,
-      isWithinWorkspace() {
-        throw new Error("tools must not use the lexical mapper containment check")
-      },
-    },
-    sync: {
-      async ensureLocal(p: string) {
-        effects.push(`ensureLocal:${p}`)
-        const node = fake.get(p)
-        const target = local(p)
-        await fs.mkdir(path.dirname(target), { recursive: true })
-        await fs.writeFile(target, node && node.type === "file" ? node.data : "")
-        return target
-      },
-      async commit(p: string) {
-        effects.push(`commit:${p}`)
-      },
-      async rename(from: string, to: string) {
-        effects.push(`rename:${from}->${to}`)
-        await fs.mkdir(path.dirname(local(to)), { recursive: true })
-        await fs.rename(local(from), local(to))
-      },
-    },
+    locks: new PathLocks(),
   }
 
   const tools = {
@@ -244,7 +236,6 @@ async function check(name: string, fn: () => Promise<void>) {
 }
 
 async function main() {
-  await fs.rm(TMP, { recursive: true, force: true })
 
   // ---- bridge -------------------------------------------------------------
   await check("gateway forwards agent and tool source", async () => {
@@ -368,7 +359,7 @@ async function main() {
   await check("edit: deny blocks the commit", async () => {
     const h = setup(denyAction("edit"))
     await assert.rejects(h.tools.edit.execute({ filePath: "src/a.ts", oldString: "1", newString: "2" }, CALL))
-    assert.equal(h.effects.some((e) => e.startsWith("commit:")), false)
+    assert.equal(h.effects.some((e) => e.startsWith("writeFile:")), false)
   })
 
   // ---- patch --------------------------------------------------------------
@@ -493,7 +484,6 @@ async function main() {
     assert.equal(outside.externalDirectory, "D:/data/*")
   })
 
-  await fs.rm(TMP, { recursive: true, force: true })
 
   console.log(`\n${pass} passed, ${failures.length} failed`)
   if (failures.length > 0) process.exit(1)

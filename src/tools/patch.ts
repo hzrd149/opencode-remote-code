@@ -1,28 +1,29 @@
 /**
  * `patch` — apply a native OpenCode patch (`*** Begin Patch …`) or a unified
- * diff to remote files through the local mirror.
+ * diff to remote files, directly over SFTP.
  *
  * Remote plumbing:
  *  - remote paths go through `resolveRemotePath()` (nothing here knows about
  *    POSIX path syntax);
- *  - each involved file is pulled/pushed on its own (`ensureLocal` / `commit`)
- *    instead of a full-mirror transfer in both directions;
- *  - "move to" is `SyncEngine.rename()` (remote rename + local rename +
- *    manifest update over SFTP) instead of a remote shell `rm` plus a
- *    reach-through into the engine's manifest.
+ *  - one permission round for the whole patch, then every involved path is
+ *    locked (`ctx.locks`, shared with `write`/`edit`), every target is read
+ *    into memory and every hunk is applied *before* anything is written: a
+ *    hunk that does not apply leaves every file untouched;
+ *  - "move to" is `RemoteFs.rename()` (`posix-rename@openssh.com` when the
+ *    server offers it, so an existing destination is replaced), followed by an
+ *    atomic write of the patched content.
  *
  * Line endings: the incoming `patchText` is normalised to LF for parsing, each
  * target file's own ending is detected from its current content, hunks are
  * applied to the LF form and the result is re-encoded with that ending. Files
  * created by a patch get `"\n"`.
  */
-import fs from "node:fs/promises"
-import path from "node:path"
-
-import { readFileWithBom, joinBom, splitBom } from "../bom.js"
+import { splitBom } from "../bom.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
 import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
+import { readExistingText, writeText, type ExistingText } from "./file-io.js"
+import { lockKey } from "./locks.js"
 import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
 
 // ========================================================================
@@ -538,6 +539,17 @@ function tryMatchUnified(lines: string[], idx: number, oldLines: string[]): numb
 // Tool definition
 // ========================================================================
 
+/** In-memory state of one path while a patch is being applied. */
+interface FileState {
+  path: string
+  /** Existed before the patch started. */
+  existed: boolean
+  /** Exists after the operations applied so far. */
+  exists: boolean
+  text: string
+  bom: boolean
+}
+
 /** One file operation prepared from the patch, ready to run per file. */
 interface PatchFile {
   /** Destination remote path (canonical). */
@@ -607,31 +619,78 @@ export function createPatchTool(ctx: RemoteToolContext): RemoteToolDefinition {
         },
       })
 
-      // One file at a time: pull just this file, patch it, push just this file.
-      for (const f of files) {
-        const sourceRemote = f.moveFrom ?? f.path
-        const sourceLocal = await ctx.sync.ensureLocal(sourceRemote)
-
-        // A missing remote file is mirrored as an empty local file (add-file
-        // path); "" therefore means "new file" and defaults to LF.
-        const existing = await readFileWithBom(fs, sourceLocal).catch(() => ({ bom: false, text: "" }))
-        const ending = detectLineEnding(existing.text)
-        const patchedLf = f.apply(normalizeToLf(existing.text))
-        const encoded = applyLineEnding(patchedLf, ending)
-        const bom = existing.bom || splitBom(patchedLf).bom
-
-        const destLocal = ctx.mapper.toLocal(f.path)
-        await fs.mkdir(path.dirname(destLocal), { recursive: true })
-
-        // Rename before writing: `rename()` moves the *existing* mirror file, so
-        // writing first would have it overwritten by the pre-patch content.
-        if (f.moveFrom) {
-          await ctx.sync.rename(f.moveFrom, f.path)
+      const keys = targets.map((t) => lockKey(ctx.ops, t.canonical))
+      await ctx.locks.run(keys, async () => {
+        // ---- phase 1: read and apply everything in memory ----------------
+        // `state` carries results between operations on the same path (two
+        // update blocks for one file, or a move followed by an update).
+        const state = new Map<string, FileState>()
+        const key = (p: string) => lockKey(ctx.ops, p)
+        const load = async (p: string): Promise<FileState> => {
+          const known = state.get(key(p))
+          if (known) return known
+          const current: ExistingText | null = await readExistingText(ctx, p)
+          const loaded: FileState = { path: p, existed: current !== null, exists: current !== null,
+            text: current?.text ?? "", bom: current?.bom ?? false }
+          state.set(key(p), loaded)
+          return loaded
         }
 
-        await fs.writeFile(destLocal, joinBom(encoded, bom), "utf-8")
-        await ctx.sync.commit(f.path)
-      }
+        const steps: { file: PatchFile; text: string; bom: boolean; created: boolean }[] = []
+        for (const f of files) {
+          const source = await load(f.moveFrom ?? f.path)
+          // A missing file is patched as "" (add-file path) and defaults to LF.
+          const ending = detectLineEnding(source.text)
+          const patchedLf = f.apply(normalizeToLf(source.text))
+          const encoded = applyLineEnding(patchedLf, ending)
+          const bom = source.bom || splitBom(patchedLf).bom
+          const next = splitBom(encoded).text
+
+          if (f.moveFrom) {
+            const dest = await load(f.path)
+            source.exists = false
+            source.text = ""
+            dest.exists = true
+            dest.text = next
+            dest.bom = bom
+            steps.push({ file: f, text: next, bom, created: !dest.existed })
+          } else {
+            const created = !source.exists
+            source.exists = true
+            source.text = next
+            source.bom = bom
+            steps.push({ file: f, text: next, bom, created })
+          }
+        }
+
+        // ---- phase 2: write ----------------------------------------------
+        const done: string[] = []
+        for (const step of steps) {
+          const f = step.file
+          try {
+            if (f.moveFrom) {
+              // Rename first so the destination keeps the source's mode/owner;
+              // the atomic write then replaces its content.
+              if (step.created) {
+                const parent = ctx.ops.dirname(f.path)
+                if (!ctx.ops.equals(parent, f.path)) await ctx.fs.mkdirp(parent)
+              }
+              await ctx.fs.rename(f.moveFrom, f.path)
+              await writeText(ctx, f.path, step.text, step.bom, false)
+              done.push(`${f.moveFrom} -> ${f.path}`)
+            } else {
+              await writeText(ctx, f.path, step.text, step.bom, step.created)
+              done.push(f.path)
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err)
+            const completed = done.length > 0 ? done.join("\n") : "(none)"
+            throw new Error(
+              `patch failed while writing ${f.path}: ${message}\n\nCompleted before failure:\n${completed}`
+            )
+          }
+        }
+      })
 
       return {
         content: `Success. Updated the following files:\n${Array.from(involvedPaths).join("\n")}`,
