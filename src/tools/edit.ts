@@ -4,371 +4,321 @@
  * Under the shared per-path lock (`ctx.locks`, also taken by `write` and
  * `patch`) the file is read into memory, the replacement is applied, the
  * permission prompt shows the diff, and the result is written back atomically
- * (`RemoteFs.writeFile`). The original content's line ending is detected and the
- * result is written back with it, so a CRLF file stays CRLF; a BOM survives.
+ * (`RemoteFs.writeFile`). A BOM survives; files that are not valid UTF-8 are
+ * refused instead of being rewritten with U+FFFD.
+ *
+ * Matching follows native OpenCode V2's edit tool (`opencode.tool.edit`,
+ * v2.5.1) exactly, because the model is prompted with its contract:
+ *
+ *  1. exact match (on LF-normalised content when the file contains `\r`);
+ *  2. otherwise the same match ignoring typographic quote, dash and space
+ *     variants (a length-preserving substitution, so offsets stay valid);
+ *  3. otherwise line by line ignoring trailing whitespace (and the same
+ *     typographic variants) on each line;
+ *  4. otherwise fail. There is no fuzzy / "block anchor" / similarity matcher:
+ *     those can silently rewrite the wrong code.
+ *
+ * Several matches without `replaceAll` fail. Line endings: `oldString` and
+ * `newString` are written with `\n`; the replacement takes the ending of the
+ * text it replaces (CRLF stays CRLF, a mixed region keeps each line's own
+ * ending). An edit whose two strings differ only in `\r` is a line-ending edit
+ * and applies to the exact bytes. An edit that would leave the file unchanged
+ * fails instead of reporting success.
  */
-import { createTwoFilesPatch, diffLines } from "diff"
-
 import { splitBom } from "../bom.js"
-import { trimDiff } from "../diff-utils.js"
+import { fileDiff, trimDiff, type FileDiffInfo } from "../diff-utils.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
 import { assertAction, authorizeExternal, locate } from "./authorize.js"
+import { pathArgument, pathProperties } from "./args.js"
 import { resolveRemotePath, type RemoteToolContext } from "./context.js"
 import { readExistingText, writeText } from "./file-io.js"
 import { lockKey } from "./locks.js"
-import { applyLineEnding, detectLineEnding, normalizeToLf } from "./text.js"
+import { normalizeToLf } from "./text.js"
 
 // ========================================================================
-// Line ending helpers live in ./text.js (shared with write / patch)
+// Matching (port of native OpenCode's edit matcher)
 // ========================================================================
 
-// ====================================================================
-// Local processing layer — ported from OpenCode 1.15.6 edit.ts
-// (removed Effect framework; replaced replaceAll to avoid $-meta bug)
-// ====================================================================
+const CRLF = "\r\n"
 
-const SINGLE_CANDIDATE_SIMILARITY_THRESHOLD = 0.0
-const MULTIPLE_CANDIDATES_SIMILARITY_THRESHOLD = 0.3
-
-function* simpleReplacer(_content: string, find: string): Generator<string> {
-  yield find
+/** Typographic quote, dash and space variants → ASCII. One code unit in, one out. */
+export function normalizeTypography(text: string): string {
+  return text
+    .replace(/[‘’‚‛]/g, "'")
+    .replace(/[“”„‟]/g, '"')
+    .replace(/[‐‑‒–—―−]/g, "-")
+    .replace(/[  -   　]/g, " ")
 }
 
-function* lineTrimmedReplacer(content: string, find: string): Generator<string> {
-  const originalLines = content.split("\n")
-  const searchLines = find.split("\n")
-  if (searchLines[searchLines.length - 1] === "") searchLines.pop()
-
-  for (let i = 0; i <= originalLines.length - searchLines.length; i++) {
-    let matches = true
-    for (let j = 0; j < searchLines.length; j++) {
-      if (originalLines[i + j].trim() !== searchLines[j].trim()) {
-        matches = false
-        break
-      }
-    }
-    if (matches) {
-      let matchStartIndex = 0
-      for (let k = 0; k < i; k++) matchStartIndex += originalLines[k].length + 1
-      let matchEndIndex = matchStartIndex
-      for (let k = 0; k < searchLines.length; k++) {
-        matchEndIndex += originalLines[i + k].length
-        if (k < searchLines.length - 1) matchEndIndex += 1
-      }
-      yield content.substring(matchStartIndex, matchEndIndex)
-    }
-  }
+interface Range {
+  start: number
+  end: number
 }
 
-function levenshtein(a: string, b: string): number {
-  if (a === "" || b === "") return Math.max(a.length, b.length)
-  const matrix = Array.from({ length: a.length + 1 }, (_, i) =>
-    Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
-  )
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1
-      matrix[i][j] = Math.min(
-        matrix[i - 1][j] + 1,
-        matrix[i][j - 1] + 1,
-        matrix[i - 1][j - 1] + cost,
-      )
-    }
+/** Non-overlapping occurrences of `needle` (non-empty) in `text`. */
+function findAll(text: string, needle: string): Range[] {
+  const ranges: Range[] = []
+  let index = 0
+  while ((index = text.indexOf(needle, index)) !== -1) {
+    ranges.push({ start: index, end: index + needle.length })
+    index += needle.length
   }
-  return matrix[a.length][b.length]
+  return ranges
 }
 
-function* blockAnchorReplacer(content: string, find: string): Generator<string> {
-  const originalLines = content.split("\n")
-  const searchLines = find.split("\n")
-  if (searchLines.length < 3) return
-  if (searchLines[searchLines.length - 1] === "") searchLines.pop()
-  const firstLineSearch = searchLines[0].trim()
-  const lastLineSearch = searchLines[searchLines.length - 1].trim()
-  const searchBlockSize = searchLines.length
-
-  const candidates: Array<{ startLine: number; endLine: number }> = []
-  for (let i = 0; i < originalLines.length; i++) {
-    if (originalLines[i].trim() !== firstLineSearch) continue
-    for (let j = i + 2; j < originalLines.length; j++) {
-      if (originalLines[j].trim() === lastLineSearch) {
-        candidates.push({ startLine: i, endLine: j })
-        break
-      }
-    }
-  }
-  if (candidates.length === 0) return
-
-  if (candidates.length === 1) {
-    const { startLine, endLine } = candidates[0]
-    const actualBlockSize = endLine - startLine + 1
-    let similarity = 0
-    let linesToCheck = Math.min(searchBlockSize - 2, actualBlockSize - 2)
-    if (linesToCheck > 0) {
-      for (let j = 1; j < searchBlockSize - 1 && j < actualBlockSize - 1; j++) {
-        const originalLine = originalLines[startLine + j].trim()
-        const searchLine = searchLines[j].trim()
-        const maxLen = Math.max(originalLine.length, searchLine.length)
-        if (maxLen === 0) continue
-        const distance = levenshtein(originalLine, searchLine)
-        similarity += (1 - distance / maxLen) / linesToCheck
-        if (similarity >= SINGLE_CANDIDATE_SIMILARITY_THRESHOLD) break
-      }
-    } else {
-      similarity = 1.0
-    }
-    if (similarity >= SINGLE_CANDIDATE_SIMILARITY_THRESHOLD) {
-      let matchStartIndex = 0
-      for (let k = 0; k < startLine; k++) matchStartIndex += originalLines[k].length + 1
-      let matchEndIndex = matchStartIndex
-      for (let k = startLine; k <= endLine; k++) {
-        matchEndIndex += originalLines[k].length
-        if (k < endLine) matchEndIndex += 1
-      }
-      yield content.substring(matchStartIndex, matchEndIndex)
-    }
-    return
-  }
-
-  let bestMatch: { startLine: number; endLine: number } | null = null
-  let maxSimilarity = -1
-  for (const candidate of candidates) {
-    const { startLine, endLine } = candidate
-    const actualBlockSize = endLine - startLine + 1
-    let similarity = 0
-    let linesToCheck = Math.min(searchBlockSize - 2, actualBlockSize - 2)
-    if (linesToCheck > 0) {
-      for (let j = 1; j < searchBlockSize - 1 && j < actualBlockSize - 1; j++) {
-        const originalLine = originalLines[startLine + j].trim()
-        const searchLine = searchLines[j].trim()
-        const maxLen = Math.max(originalLine.length, searchLine.length)
-        if (maxLen === 0) continue
-        const distance = levenshtein(originalLine, searchLine)
-        similarity += 1 - distance / maxLen
-      }
-      similarity /= linesToCheck
-    } else {
-      similarity = 1.0
-    }
-    if (similarity > maxSimilarity) {
-      maxSimilarity = similarity
-      bestMatch = candidate
-    }
-  }
-  if (maxSimilarity >= MULTIPLE_CANDIDATES_SIMILARITY_THRESHOLD && bestMatch) {
-    const { startLine, endLine } = bestMatch
-    let matchStartIndex = 0
-    for (let k = 0; k < startLine; k++) matchStartIndex += originalLines[k].length + 1
-    let matchEndIndex = matchStartIndex
-    for (let k = startLine; k <= endLine; k++) {
-      matchEndIndex += originalLines[k].length
-      if (k < endLine) matchEndIndex += 1
-    }
-    yield content.substring(matchStartIndex, matchEndIndex)
-  }
-}
-
-function* whitespaceNormalizedReplacer(content: string, find: string): Generator<string> {
-  const normalizeWhitespace = (text: string) => text.replace(/\s+/g, " ").trim()
-  const normalizedFind = normalizeWhitespace(find)
-  const lines = content.split("\n")
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (normalizeWhitespace(line) === normalizedFind) {
-      yield line
-    } else {
-      const normalizedLine = normalizeWhitespace(line)
-      if (normalizedLine.includes(normalizedFind)) {
-        const words = find.trim().split(/\s+/)
-        if (words.length > 0) {
-          const pattern = words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+")
-          try {
-            const regex = new RegExp(pattern)
-            const match = line.match(regex)
-            if (match) yield match[0]
-          } catch {}
-        }
-      }
-    }
-  }
-  const findLines = find.split("\n")
-  if (findLines.length > 1) {
-    for (let i = 0; i <= lines.length - findLines.length; i++) {
-      const block = lines.slice(i, i + findLines.length)
-      if (normalizeWhitespace(block.join("\n")) === normalizedFind) yield block.join("\n")
-    }
-  }
-}
-
-function* indentationFlexibleReplacer(content: string, find: string): Generator<string> {
-  const removeIndentation = (text: string) => {
-    const lines = text.split("\n")
-    const nonEmptyLines = lines.filter((line) => line.trim().length > 0)
-    if (nonEmptyLines.length === 0) return text
-    const minIndent = Math.min(
-      ...nonEmptyLines.map((line) => {
-        const match = line.match(/^(\s*)/)
-        return match ? match[1].length : 0
-      }),
-    )
-    return lines.map((line) => (line.trim().length === 0 ? line : line.slice(minIndent))).join("\n")
-  }
-  const normalizedFind = removeIndentation(find)
-  const contentLines = content.split("\n")
-  const findLines = find.split("\n")
-  for (let i = 0; i <= contentLines.length - findLines.length; i++) {
-    const block = contentLines.slice(i, i + findLines.length).join("\n")
-    if (removeIndentation(block) === normalizedFind) yield block
-  }
-}
-
-function* escapeNormalizedReplacer(content: string, find: string): Generator<string> {
-  const unescapeString = (str: string): string => {
-    return str.replace(/\\(n|t|r|'|"|`|\\|\n|\$)/g, (match, capturedChar) => {
-      switch (capturedChar) {
-        case "n": return "\n"
-        case "t": return "\t"
-        case "r": return "\r"
-        case "'": return "'"
-        case '"': return '"'
-        case "`": return "`"
-        case "\\": return "\\"
-        case "\n": return "\n"
-        case "$": return "$"
-        default: return match
+/**
+ * Line-by-line match ignoring trailing whitespace (and typographic variants)
+ * on each line. A match starts at a line start; it ends after the last line's
+ * newline when `find` ends with one, else at the end of that line's content.
+ */
+function trailingWhitespaceMatches(content: string, find: string): Range[] {
+  const finalNewline = find.endsWith("\n")
+  const wanted = find.split("\n")
+  if (finalNewline) wanted.pop()
+  const lines = [...content.matchAll(/[^\n]*(?:\n|$)/g)]
+    .filter((m) => m[0] !== "")
+    .map((m) => {
+      const newline = m[0].endsWith("\n")
+      const text = newline ? m[0].slice(0, -1) : m[0]
+      const start = m.index ?? 0
+      return {
+        start,
+        end: start + m[0].length,
+        text,
+        contentEnd: start + text.length - (text.endsWith("\r") ? 1 : 0),
+        newline,
       }
     })
-  }
-  const unescapedFind = unescapeString(find)
-  if (content.includes(unescapedFind)) yield unescapedFind
-  const lines = content.split("\n")
-  const findLines = unescapedFind.split("\n")
-  for (let i = 0; i <= lines.length - findLines.length; i++) {
-    const block = lines.slice(i, i + findLines.length).join("\n")
-    if (unescapeString(block) === unescapedFind) yield block
-  }
+  const key = (line: string) => normalizeTypography(line.trimEnd())
+  const found: Range[] = []
+  lines.forEach((line, index) => {
+    const block = lines.slice(index, index + wanted.length)
+    if (block.length !== wanted.length) return
+    if (!block.every((candidate, i) => key(candidate.text) === key(wanted[i] as string))) return
+    const last = block[block.length - 1]!
+    if (finalNewline && !last.newline) return
+    const range = { start: line.start, end: finalNewline ? last.end : last.contentEnd }
+    if (found.some((r) => r.end > range.start && r.start < range.end)) return
+    found.push(range)
+  })
+  return found
 }
 
-function* multiOccurrenceReplacer(content: string, find: string): Generator<string> {
-  let startIndex = 0
-  while (true) {
-    const index = content.indexOf(find, startIndex)
-    if (index === -1) break
-    yield find
-    startIndex = index + find.length
+/** A `\n` that is not part of a `\r\n`. */
+function hasLoneLf(text: string): boolean {
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+    if (i === 0 || text.charCodeAt(i - 1) !== 13) return true
   }
+  return false
 }
 
-function* trimmedBoundaryReplacer(content: string, find: string): Generator<string> {
-  const trimmedFind = find.trim()
-  if (trimmedFind === find) return
-  if (content.includes(trimmedFind)) yield trimmedFind
-  const lines = content.split("\n")
-  const findLines = find.split("\n")
-  for (let i = 0; i <= lines.length - findLines.length; i++) {
-    const block = lines.slice(i, i + findLines.length).join("\n")
-    if (block.trim() === trimmedFind) yield block
-  }
+/** The dominant line ending of `text`; `fallback` when there is none or a tie. */
+function dominantEnding(text: string, fallback: string): string {
+  if (!text.includes(CRLF)) return text.includes("\n") ? "\n" : fallback
+  const crlf = text.split(CRLF).length - 1
+  const lf = text.split("\n").length - 1 - crlf
+  if (crlf === lf) return fallback
+  return crlf > lf ? CRLF : "\n"
 }
 
-function* contextAwareReplacer(content: string, find: string): Generator<string> {
-  const findLines = find.split("\n")
-  if (findLines.length < 3) return
-  if (findLines[findLines.length - 1] === "") findLines.pop()
-  const contentLines = content.split("\n")
-  const firstLine = findLines[0].trim()
-  const lastLine = findLines[findLines.length - 1].trim()
-  for (let i = 0; i < contentLines.length; i++) {
-    if (contentLines[i].trim() !== firstLine) continue
-    for (let j = i + 2; j < contentLines.length; j++) {
-      if (contentLines[j].trim() === lastLine) {
-        const blockLines = contentLines.slice(i, j + 1)
-        const block = blockLines.join("\n")
-        if (blockLines.length === findLines.length) {
-          let matchingLines = 0
-          let totalNonEmptyLines = 0
-          for (let k = 1; k < blockLines.length - 1; k++) {
-            const blockLine = blockLines[k].trim()
-            const findLine = findLines[k].trim()
-            if (blockLine.length > 0 || findLine.length > 0) {
-              totalNonEmptyLines++
-              if (blockLine === findLine) matchingLines++
-            }
-          }
-          if (totalNonEmptyLines === 0 || matchingLines / totalNonEmptyLines >= 0.5) {
-            yield block
-            break
-          }
-        }
-        break
-      }
+/** Largest alignment table built for a mixed-ending region (cells). */
+const MAX_ALIGNMENT_CELLS = 4_000_000
+
+/**
+ * LCS alignment of two line lists: `result[j]` is the index in `a` that line
+ * `j` of `b` corresponds to (pairing unmatched runs positionally).
+ */
+function alignLines(a: string[], b: string[]): number[] {
+  const width = b.length + 1
+  const table = new Uint32Array((a.length + 1) * width)
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      table[i * width + j] =
+        a[i] === b[j]
+          ? (table[(i + 1) * width + j + 1] as number) + 1
+          : Math.max(table[(i + 1) * width + j] as number, table[i * width + j + 1] as number)
     }
   }
+  const result: number[] = []
+  let before: number[] = []
+  let after: number[] = []
+  const flush = () => {
+    after.forEach((j, k) => {
+      if (before[k] !== undefined) result[j] = before[k] as number
+    })
+    before = []
+    after = []
+  }
+  let i = 0
+  let j = 0
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      flush()
+      result[j++] = i++
+      continue
+    }
+    if ((table[(i + 1) * width + j] as number) >= (table[i * width + j + 1] as number)) before.push(i++)
+    else after.push(j++)
+  }
+  while (i < a.length) before.push(i++)
+  while (j < b.length) after.push(j++)
+  flush()
+  return result
 }
 
-function replaceContent(
+/**
+ * Give the LF `replacement` the line endings of the `matched` original text:
+ * uniform regions get their ending, a mixed region is aligned line by line.
+ */
+function reapplyEndings(matched: string, replacement: string, ending: string): string {
+  if (!replacement.includes("\n")) return replacement
+  if (!matched.includes("\n")) return ending === "\n" ? replacement : replacement.replaceAll("\n", ending)
+  if (ending === "\n" && !matched.includes(CRLF)) return replacement
+  if (ending === CRLF && !hasLoneLf(matched)) return replacement.replaceAll("\n", CRLF)
+  const original = matched.split(/\r?\n/)
+  const endings = [...matched.matchAll(/\r?\n/g)].map((m) => m[0])
+  const next = replacement.split("\n")
+  if ((original.length + 1) * (next.length + 1) > MAX_ALIGNMENT_CELLS) {
+    return replacement.replaceAll("\n", ending)
+  }
+  const key = (line: string) => normalizeTypography(line.trimEnd())
+  const map = alignLines(original.map(key), next.map(key))
+  return next
+    .map((line, j) => (j === next.length - 1 ? line : line + (endings[map[j] as number] ?? ending)))
+    .join("")
+}
+
+/** Number of entries of the sorted `values` below `x`. */
+function countBelow(values: number[], x: number): number {
+  let lo = 0
+  let hi = values.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if ((values[mid] as number) < x) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+interface MatchPlan {
+  matches: Range[]
+  replace: (range: Range) => string
+}
+
+function planMatches(content: string, oldString: string, newString: string): MatchPlan {
+  const hasCr = content.includes("\r")
+  const lf = hasCr ? content.replaceAll(CRLF, "\n") : content
+  const find = oldString.replaceAll(CRLF, "\n")
+  const replacement = newString.replaceAll(CRLF, "\n")
+  const exact = findAll(lf, find)
+  const typographic = exact.length > 0 ? [] : findAll(normalizeTypography(lf), normalizeTypography(find))
+  const lines =
+    exact.length > 0 || typographic.length > 0 ? [] : trailingWhitespaceMatches(lf, find)
+  const matches = exact.length > 0 ? exact : typographic.length > 0 ? typographic : lines
+  if (!hasCr) return { matches, replace: () => replacement }
+
+  // Map LF offsets back to the original: each removed `\r` sits before the
+  // `\n` at LF offset `crlfs[k]`.
+  const crlfs = [...content.matchAll(/\r\n/g)].map((m, k) => (m.index ?? 0) - k)
+  const fileEnding = dominantEnding(content, "\n")
+  return {
+    matches: matches.map((r) => ({
+      start: r.start + countBelow(crlfs, r.start),
+      end: r.end + countBelow(crlfs, r.end),
+    })),
+    replace: (range) => {
+      const matched = content.slice(range.start, range.end)
+      return reapplyEndings(matched, replacement, dominantEnding(matched, fileEnding))
+    },
+  }
+}
+
+export interface EditOutcome {
+  /** The file's new text (BOM not included). */
+  content: string
+  /** Matches found (all of them are replaced only with `replaceAll`). */
+  count: number
+}
+
+/**
+ * Apply one edit to `content` (BOM already split off) with native OpenCode's
+ * matching rules and error messages. `path` only appears in messages.
+ */
+export function applyEdit(
   content: string,
   oldString: string,
   newString: string,
-  replaceAll = false,
-): string {
+  replaceAll: boolean,
+  path: string
+): EditOutcome {
   if (oldString === newString) {
     throw new Error("No changes to apply: oldString and newString are identical.")
   }
   if (oldString === "") {
-    return newString
+    throw new Error("oldString must not be empty. Use write to create or overwrite a file.")
   }
+  // Strings that differ only in `\r` change line endings: exact bytes only.
+  const endingsOnly = oldString.replaceAll("\r", "") === newString.replaceAll("\r", "")
+  const { matches, replace } = endingsOnly
+    ? { matches: findAll(content, oldString), replace: () => newString }
+    : planMatches(content, oldString, newString)
 
-  let notFound = true
-  for (const replacer of [
-    simpleReplacer,
-    lineTrimmedReplacer,
-    blockAnchorReplacer,
-    whitespaceNormalizedReplacer,
-    indentationFlexibleReplacer,
-    escapeNormalizedReplacer,
-    trimmedBoundaryReplacer,
-    contextAwareReplacer,
-    multiOccurrenceReplacer,
-  ]) {
-    for (const search of replacer(content, oldString)) {
-      const index = content.indexOf(search)
-      if (index === -1) continue
-      notFound = false
-      if (replaceAll) {
-        // Manual replacement to avoid String.replaceAll's $-meta-character semantics
-        let result = content
-        let idx = result.indexOf(search)
-        while (idx !== -1) {
-          result = result.substring(0, idx) + newString + result.substring(idx + search.length)
-          idx = result.indexOf(search, idx + newString.length)
-        }
-        return result
-      }
-      const lastIndex = content.lastIndexOf(search)
-      if (index !== lastIndex) continue
-      return content.substring(0, index) + newString + content.substring(index + search.length)
-    }
-  }
-
-  if (notFound) {
+  if (matches.length === 0) {
+    const hint = alreadyAppliedHint(content, newString)
     throw new Error(
-      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
+      `Could not find oldString in ${path}. It must match exactly, including whitespace and indentation.` +
+        (hint ? `\n${hint}` : "")
     )
   }
-  throw new Error(
-    "Found multiple matches for oldString. Provide more surrounding context to make the match unique.",
-  )
+  if (matches.length > 1 && !replaceAll) {
+    throw new Error(
+      `Found ${matches.length} matches for oldString, but expected exactly one. Add more surrounding context ` +
+        `to make oldString unique, or set replaceAll to true to replace every occurrence.`
+    )
+  }
+  const chosen = replaceAll ? matches : matches.slice(0, 1)
+  let result = ""
+  let cursor = 0
+  for (const range of chosen) {
+    result += content.slice(cursor, range.start) + replace(range)
+    cursor = range.end
+  }
+  result += content.slice(cursor)
+  if (result === content) {
+    throw new Error(
+      endingsOnly
+        ? `No changes to apply: ${path} already has those line endings.`
+        : `No changes to apply: the edit leaves ${path} unchanged. Line endings follow the file; ` +
+            `to change them, write \\r explicitly in oldString or newString.`
+    )
+  }
+  return { content: result, count: matches.length }
 }
 
-function countDiffStats(oldText: string, newText: string): { additions: number; deletions: number } {
-  let additions = 0
-  let deletions = 0
-  for (const change of diffLines(oldText, newText)) {
-    if (change.added) additions += change.count || 0
-    if (change.removed) deletions += change.count || 0
-  }
-  return { additions, deletions }
+/**
+ * Native also offers "the closest lines in the file" on a miss, but only when
+ * `read` is allowed without asking; this tool cannot check that silently, so
+ * it never echoes file content the caller was not shown — only this hint.
+ */
+function alreadyAppliedHint(content: string, newString: string): string | undefined {
+  const replacement = newString.replaceAll(CRLF, "\n")
+  if (replacement.trim().length < 20) return undefined
+  return normalizeTypography(content.replaceAll(CRLF, "\n")).includes(normalizeTypography(replacement))
+    ? "newString is already in the file, so this edit may already be applied."
+    : undefined
+}
+
+/**
+ * Diff for clients and the permission prompt. CRLF files are diffed as LF so
+ * the patch does not carry `\r` on every line — unless the edit only changed
+ * line endings, which an LF diff would hide.
+ */
+export function editDiff(file: string, before: string, after: string, status: FileDiffInfo["status"] = "modified"): FileDiffInfo {
+  const lfBefore = normalizeToLf(before)
+  const lfAfter = normalizeToLf(after)
+  return lfBefore === lfAfter && before !== after
+    ? fileDiff(file, before, after, status)
+    : fileDiff(file, lfBefore, lfAfter, status)
 }
 
 // ========================================================================
@@ -382,80 +332,65 @@ export function createEditTool(ctx: RemoteToolContext): RemoteToolDefinition {
     input: {
       type: "object",
       properties: {
-        filePath: {
-          type: "string",
-          description: "The absolute path to the file to modify",
-        },
-        oldString: { type: "string", description: "The text to replace" },
+        ...pathProperties("The path to the file to modify (absolute, or relative to the workspace root)"),
+        oldString: { type: "string", description: "The exact text to replace (must not be empty)" },
         newString: {
           type: "string",
           description: "The text to replace it with (must be different from oldString)",
         },
         replaceAll: {
           type: "boolean",
-          description: "Replace all occurrences of oldString (default false)",
+          description:
+            "Replace every occurrence of oldString. When false (default), oldString must match exactly once.",
         },
       },
-      required: ["filePath", "oldString", "newString"],
+      required: ["oldString", "newString"],
       additionalProperties: false,
     },
+    // Native `edit` output codec: the one-line summary string.
+    output: { type: "string" },
+    options: { codemode: false, permission: "edit" },
     async execute(args, identity) {
-      if (args.oldString === args.newString) {
+      const input = pathArgument(args)
+      const oldString = typeof args.oldString === "string" ? args.oldString : ""
+      const newString = typeof args.newString === "string" ? args.newString : ""
+      // Cheap argument errors before any I/O or prompt (same text as applyEdit).
+      if (oldString === newString) {
         throw new Error("No changes to apply: oldString and newString are identical.")
       }
+      if (oldString === "") {
+        throw new Error("oldString must not be empty. Use write to create or overwrite a file.")
+      }
 
-      const remotePath = resolveRemotePath(ctx, args.filePath)
+      const remotePath = resolveRemotePath(ctx, input)
       // Outside the canonical workspace root: one `external_directory` prompt
       // before the file is read. The `edit` prompt (with the diff) follows.
       const target = await locate(ctx, remotePath, "file")
       await authorizeExternal(ctx, identity, [target])
 
       return ctx.locks.run([lockKey(ctx.ops, target.canonical)], async () => {
-        const current = await readExistingText(ctx, remotePath)
-        const existed = current !== null
-        if (!existed && args.oldString !== "") {
-          throw new Error(`File ${remotePath} not found`)
+        let current
+        try {
+          current = await readExistingText(ctx, remotePath)
+        } catch (err) {
+          throw new Error(`Unable to edit ${remotePath}: ${err instanceof Error ? err.message : String(err)}`)
         }
-        const content = current?.text ?? ""
-        const bom = current?.bom ?? false
+        if (current === null) throw new Error(`File not found: ${remotePath}`)
 
-        // Keep the file's own line ending (CRLF stays CRLF).
-        const ending = detectLineEnding(content)
-        const oldNorm = applyLineEnding(args.oldString, ending)
-        const newNorm = applyLineEnding(args.newString, ending)
-
-        const result = replaceContent(content, oldNorm, newNorm, args.replaceAll ?? false)
-
-        // Build diff preview for permission request (LF-normalised: never show \r)
-        const diffPreview = generateDiffPreview(
-          remotePath,
-          normalizeToLf(content),
-          normalizeToLf(result)
-        )
+        const outcome = applyEdit(current.text, oldString, newString, args.replaceAll === true, remotePath)
+        const diff = editDiff(target.resource, current.text, outcome.content)
         await assertAction(ctx, identity, [target], {
           action: "edit",
-          metadata: { filepath: remotePath, diff: diffPreview },
+          metadata: { filepath: remotePath, diff: trimDiff(diff.patch), files: [diff] },
         })
 
-        const next = splitBom(result)
-        await writeText(ctx, remotePath, next.text, bom || next.bom, !existed)
+        // A BOM typed into newString at the very start is folded into the flag.
+        const next = splitBom(outcome.content)
+        await writeText(ctx, remotePath, next.text, current.bom || next.bom, false)
 
-        const stats = countDiffStats(content, result)
-
-        return {
-          content: `Edit applied successfully.`,
-          metadata: {
-            title: remotePath,
-            filepath: remotePath,
-            additions: stats.additions,
-            deletions: stats.deletions,
-          },
-        }
+        const summary = `Edited ${target.resource} (${outcome.count} replacement${outcome.count === 1 ? "" : "s"})`
+        return { output: summary, content: summary, metadata: { files: [diff] } }
       })
     },
   }
-}
-
-function generateDiffPreview(filePath: string, oldText: string, newText: string): string {
-  return trimDiff(createTwoFilesPatch(filePath, filePath, oldText, newText))
 }

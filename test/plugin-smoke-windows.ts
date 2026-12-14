@@ -503,7 +503,7 @@ export async function runPluginSmokeWindows(opts: {
 
   await check("write creates C:/Users/test/proj/src/e2e.ts and the bytes land on disk", async () => {
     const res = await execute("write", { filePath: e2eRemote, content: e2eBody })
-    assert.match(String(res.content), /Wrote file successfully/, `unexpected write result: ${res.content}`)
+    assert.match(String(res.content), /^(Created|Wrote) file successfully: /, `unexpected write result: ${res.content}`)
 
     const onDisk = await fsp.readFile(e2eLocal, "utf8")
     assert.equal(onDisk, e2eBody, `content on disk differs from what write() was given`)
@@ -515,7 +515,7 @@ export async function runPluginSmokeWindows(opts: {
   await check("read returns the same content with line numbers; CRLF files keep their line count", async () => {
     const res = await execute("read", { filePath: e2eRemote })
     assert.ok(
-      String(res.content).includes(`<path>${e2eRemote}</path>`),
+      String(res.content).startsWith(`Read file ${e2eRemote}, lines `),
       `read did not report the remote path: ${JSON.stringify(res.content).slice(0, 200)}`
     )
     const rendered = lines(res.content)
@@ -542,7 +542,7 @@ export async function runPluginSmokeWindows(opts: {
     const crlfRead = String((await execute("read", { filePath: `${WORKDIR}/${crlfName}` })).content)
     const lfRead = String((await execute("read", { filePath: `${WORKDIR}/${lfName}` })).content)
     const totalOf = (text) => {
-      const m = /total (\d+) lines/.exec(text)
+      const m = /, lines 1-(\d+)\n/.exec(text)
       assert.ok(m, `read did not report a line total: ${JSON.stringify(text.slice(-200))}`)
       return Number(m[1])
     }
@@ -551,9 +551,9 @@ export async function runPluginSmokeWindows(opts: {
       totalOf(lfRead),
       `CRLF and LF twins report a different line count:\nCRLF: ${JSON.stringify(crlfRead.slice(-120))}\nLF:   ${JSON.stringify(lfRead.slice(-120))}`
     )
-    assert.equal(totalOf(crlfRead), 4, "3 CRLF lines + trailing newline should render as 4 split lines")
-    // The \r must still be there — that is what "CRLF preserved" means at this layer.
-    assert.ok(crlfRead.includes("1: alpha\r"), `read dropped the CR of a CRLF line: ${JSON.stringify(crlfRead.slice(0, 200))}`)
+    assert.equal(totalOf(crlfRead), 3, "3 CRLF lines + trailing newline are 3 lines (no phantom last line)")
+    // Native read shows CRLF lines without their \r (the file itself keeps it).
+    assert.ok(crlfRead.includes("1: alpha\n"), `unexpected CRLF rendering: ${JSON.stringify(crlfRead.slice(0, 200))}`)
 
     // --- write over a CRLF file keeps it CRLF --------------------------------
     const nextBody = "one\ntwo\nthree\n"
@@ -576,7 +576,7 @@ export async function runPluginSmokeWindows(opts: {
       oldString: "export const answer = 42",
       newString: "export const answer = 43",
     })
-    assert.match(String(res.content), /Edit applied successfully/, `unexpected edit result: ${res.content}`)
+    assert.match(String(res.content), /^Edited .* \(1 replacement\)$/, `unexpected edit result: ${res.content}`)
     const onDisk = await fsp.readFile(e2eLocal, "utf8")
     assert.ok(onDisk.includes("export const answer = 43"), `the edit did not reach the remote file:\n${onDisk}`)
     assert.ok(!onDisk.includes("export const answer = 42"), "the old string is still present on disk")
@@ -633,7 +633,7 @@ export async function runPluginSmokeWindows(opts: {
   await check("read lists a directory with trailing '/' for subdirectories and hints on a typo", async () => {
     const res = await execute("read", { filePath: WORKDIR })
     const text = String(res.content)
-    assert.ok(text.includes("<type>directory</type>"), `expected a directory listing: ${JSON.stringify(text.slice(0, 200))}`)
+    assert.ok(text.startsWith(`Read directory ${WORKDIR}, entries `), `expected a directory listing: ${JSON.stringify(text.slice(0, 200))}`)
     const entries = lines(text)
     assert.ok(entries.includes("src/"), `missing "src/" (trailing slash) in: ${JSON.stringify(entries)}`)
     assert.ok(

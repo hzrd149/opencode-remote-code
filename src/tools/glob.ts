@@ -21,6 +21,7 @@
 import { matchGlob } from "../remote/glob.js"
 import { walk, type WalkFile } from "../remote/walk.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { positiveInteger } from "./args.js"
 import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, truncationNote, type RemoteToolContext } from "./context.js"
 
@@ -40,9 +41,29 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
           description:
             "The directory to search in (absolute path on the remote machine). Omit to search the workspace root.",
         },
+        hidden: {
+          type: "boolean",
+          description: "Include hidden files and directories (default: false).",
+        },
+        limit: {
+          type: "integer",
+          exclusiveMinimum: 0,
+          description: "Maximum number of matching files to return (default: 100)",
+        },
       },
       required: ["pattern"],
       additionalProperties: false,
+    },
+    // Native tools are direct calls unless full Code Mode is configured.
+    options: { codemode: false },
+    // Native `glob` output codec: `FileSystem.Entry[]`.
+    output: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { path: { type: "string" }, type: { type: "string", enum: ["file", "directory"] } },
+        required: ["path", "type"],
+      },
     },
 
     async execute(args, call) {
@@ -66,7 +87,9 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
         resources: [pattern],
         metadata: { pattern, root: target.resource, ...(args.path ? { path: args.path } : {}) },
       })
-      const limit = Math.max(1, ctx.limits.globResults)
+      const limit = positiveInteger(args.limit, "limit") ?? Math.max(1, ctx.limits.globResults)
+      // Native default: dot-files and dot-directories are skipped unless asked for.
+      const hidden = args.hidden === true
 
       const walkResult = await walk(ctx.fs, ctx.ops, searchDir, {
         ignore: ctx.ignore,
@@ -79,8 +102,10 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
       // NTFS is case-insensitive, POSIX is not — `ops.kind` is the only place in
       // the plugin that fact is allowed to surface (§3.3).
       const caseInsensitive = ctx.ops.kind === "windows"
-      const matched = walkResult.files.filter((file: WalkFile) =>
-        matchGlob(pattern, file.rel, { caseInsensitive })
+      const matched = walkResult.files.filter(
+        (file: WalkFile) =>
+          (hidden || !file.rel.split("/").some((segment) => segment.startsWith("."))) &&
+          matchGlob(pattern, file.rel, { caseInsensitive })
       )
 
       // Newest first, path ascending on ties (mtime granularity is 1 s over
@@ -95,6 +120,9 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const truncated = capped || walkResult.truncated
 
       const lines: string[] = shown.map((file) => ctx.ops.join(searchDir, file.rel))
+      // Native entries are relative to the session directory: here the
+      // workspace root (absolute when the search is outside it).
+      const output = lines.map((absolute) => ({ path: rootRelative(ctx, absolute), type: "file" as const }))
 
       if (truncated) {
         // Only reached with an empty `lines` when the walk was cut short before
@@ -117,6 +145,7 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
       }
 
       return {
+        output,
         content: lines.join("\n"),
         metadata: {
           title: searchDir,
@@ -126,4 +155,12 @@ export function createGlobTool(ctx: RemoteToolContext): RemoteToolDefinition {
       }
     },
   }
+}
+
+/** `p` relative to the workspace root, or `p` itself when it lies outside. */
+export function rootRelative(ctx: Pick<RemoteToolContext, "ops" | "remoteRoot">, p: string): string {
+  const root = ctx.ops.normalize(ctx.remoteRoot)
+  if (!ctx.ops.contains(root, p)) return p
+  const rel = ctx.ops.segments(p).slice(ctx.ops.segments(root).length).join("/")
+  return rel === "" ? "." : rel
 }

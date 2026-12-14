@@ -31,6 +31,7 @@
  */
 import { compileSearchPattern, searchFiles } from "../remote/search.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { positiveInteger } from "./args.js"
 import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, truncationNote, type RemoteToolContext } from "./context.js"
 
@@ -58,11 +59,18 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
           type: "string",
           description: "File pattern to include in the search (e.g. '*.js', '*.{ts,tsx}')",
         },
+        limit: {
+          type: "integer",
+          exclusiveMinimum: 0,
+          description: "Maximum number of matching lines to return (default: 100)",
+        },
       },
       required: ["pattern"],
       additionalProperties: false,
     },
 
+    // Native tools are direct calls unless full Code Mode is configured.
+    options: { codemode: false },
     async execute(args, call) {
       const pattern = typeof args.pattern === "string" ? args.pattern : ""
       if (pattern.trim() === "") {
@@ -78,6 +86,7 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
         throw new Error(`Pattern ${JSON.stringify(pattern)}: ${detail}`)
       }
 
+      const maxMatches = positiveInteger(args.limit, "limit") ?? ctx.limits.searchMatches
       const searchDir = args.path ? resolveRemotePath(ctx, args.path) : ctx.remoteRoot
       const include = typeof args.include === "string" && args.include.trim() !== ""
         ? args.include
@@ -102,7 +111,7 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
         pattern,
         include,
         ignore: ctx.ignore,
-        maxMatches: ctx.limits.searchMatches,
+        maxMatches,
         maxBytes: ctx.limits.searchBytes,
         maxFileSize: ctx.limits.searchFileSize,
         maxMillis: ctx.limits.searchMillis,

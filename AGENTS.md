@@ -61,8 +61,9 @@ Never log passwords or private-key paths.
 - One multiplexed SSH connection per pool carries every exec channel and one
   persistent SFTP session; `withSftp` callers share that `SFTPWrapper`, so they
   must not `end()` it or leave listeners on it.
-- Patch delete hunks currently empty files rather than unlinking them. Treat a
-  change to this behaviour as a separate functional change.
+- Patch delete hunks (`*** Delete File:` and unified `+++ /dev/null`) unlink the
+  file like native OpenCode; deleting a missing path fails before anything is
+  written.
 - Nothing is cached on the local disk: every tool call sees current remote state.
   Locks serialise tool calls within one backend only; other sessions or remote
   processes can still race, which atomic writes keep from truncating files.

@@ -337,7 +337,7 @@ export async function runPluginSmoke(opts: {
   await run("write creates a file (and its parent directory)", "write", { filePath: "/smoke/a.txt", content: "alpha\nbeta\n" },
     ["edit:smoke/a.txt"], async () => expect((await readLocal("/smoke/a.txt")) === "alpha\nbeta\n", "file content differs"))
 
-  await run("read returns numbered lines", "read", { filePath: "/smoke/a.txt" },
+  await run("read returns numbered lines", "read", { path: "/smoke/a.txt" },
     ["read:smoke/a.txt"], (text) => expect(text.includes("1: alpha") && text.includes("2: beta"), `unexpected read: ${text.slice(0, 400)}`))
 
   await run("edit replaces text in place", "edit", { filePath: "/smoke/a.txt", oldString: "beta", newString: "gamma" },
@@ -359,7 +359,7 @@ export async function runPluginSmoke(opts: {
   await run("patch updates, moves over an existing file and adds", "patch", { patchText },
     ["edit:smoke/a.txt|smoke/b.txt|smoke/c.txt"], async () => {
       expect((await readLocal("/smoke/b.txt")) === "alpha\ndelta\n", "moved file content differs")
-      expect((await readLocal("/smoke/c.txt")) === "created by patch", "added file content differs")
+      expect((await readLocal("/smoke/c.txt")) === "created by patch\n", "added file content differs")
       const gone = await fsp.stat(local("/smoke/a.txt")).then(() => false, () => true)
       expect(gone, "move source still exists")
     })
