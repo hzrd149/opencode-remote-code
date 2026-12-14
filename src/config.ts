@@ -27,6 +27,7 @@
  *     pty allocation) are **hard errors** with an actionable message, not
  *     silently ignored options (V2 ignored them, then failed mysteriously).
  */
+import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -71,6 +72,13 @@ export interface RemoteConfig {
    * local files in the same session.
    */
   activateIn: string[]
+  /**
+   * Load `<workdir>/AGENTS.md` from the remote into the prompt (framed as
+   * untrusted remote content). Default true; `remoteAgentsMd: false` disables it.
+   */
+  remoteAgentsMd: boolean
+  /** Prefix for debug-log lines (runtime sessions set their session ID). */
+  logTag?: string
 }
 
 /** Default SSH connection pool sizing (V2's REMOTE_POOL_* defaults). */
@@ -105,6 +113,7 @@ const OPTION_KEYS = {
   timeout: ["timeout"],
   pool: ["pool"],
   activateIn: ["activateIn", "activate-in"],
+  remoteAgentsMd: ["remoteAgentsMd", "remote-agents-md"],
 } as const
 
 /**
@@ -204,6 +213,13 @@ function readString(options: Record<string, unknown>, keys: readonly string[]): 
   return trimmed === "" ? undefined : trimmed
 }
 
+/** Secrets are used verbatim: leading/trailing spaces can be part of a password. */
+function readSecret(options: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  const hit = readRaw(options, keys)
+  if (!hit || typeof hit.value !== "string" || hit.value === "") return undefined
+  return hit.value
+}
+
 /** Numbers may arrive as numbers or numeric strings ("121000" in JSONC). */
 function readNumber(options: Record<string, unknown>, keys: readonly string[]): number | undefined {
   const hit = readRaw(options, keys)
@@ -253,6 +269,42 @@ function defaultUser(): string {
     // os.userInfo() throws on some stripped-down environments.
   }
   return "root"
+}
+
+// ---------------------------------------------------------------------------
+// Secret redaction
+// ---------------------------------------------------------------------------
+
+/** `scheme://user:secret@host` -> `scheme://user:***@host`, before text reaches any error or log. */
+export function redactUrlUserinfo(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]*):[^/@\s]*@/gi, "$1$2:***@")
+}
+
+/**
+ * Remove credentials from text that may reach logs, errors or RPC responses:
+ * the password, the private-key path (as configured and as expanded) and URL
+ * userinfo. Never throws.
+ */
+export function redactSecrets(text: string, config?: object | null): string {
+  let out = redactUrlUserinfo(String(text))
+  const values = new Map<string, string>()
+  if (config) {
+    const record = config as Record<string, unknown>
+    for (const key of OPTION_KEYS.identity) {
+      const value = record[key]
+      if (typeof value !== "string" || value.trim().length < 2) continue
+      for (const form of [value, value.trim(), expandHome(value), path.resolve(expandHome(value))]) {
+        values.set(form, "<key file>")
+      }
+    }
+    const password = record["password"]
+    if (typeof password === "string" && password !== "") values.set(password, "<password>")
+  }
+  // Longest first, so a path is not partially replaced by one of its prefixes.
+  for (const [value, label] of [...values].sort((a, b) => b[0].length - a[0].length)) {
+    out = out.split(value).join(label)
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +384,7 @@ function tokenize(command: string): string[] {
       }
       if (!closed) {
         throw new Error(
-          `Remote Code: unterminated single quote in the ssh command: ${command}. ` +
+          `Remote Code: unterminated single quote in the ssh command: ${redactUrlUserinfo(command)}. ` +
             `Close the quote, or drop the quoting if the path has no spaces.`
         )
       }
@@ -362,7 +414,7 @@ function tokenize(command: string): string[] {
       }
       if (!closed) {
         throw new Error(
-          `Remote Code: unterminated double quote in the ssh command: ${command}. ` +
+          `Remote Code: unterminated double quote in the ssh command: ${redactUrlUserinfo(command)}. ` +
             `Close the quote, or drop the quoting if the path has no spaces.`
         )
       }
@@ -445,10 +497,18 @@ function applySshOption(spec: string, extraOptions: string[]): void {
   extraOptions.push("-o", `${canonical}=${rawValue}`)
 }
 
-function parseSshUrl(url: string): ParsedSshTarget {
+function parseSshUrl(raw: string): ParsedSshTarget {
+  // Reject (and never echo) URL passwords before anything can fail on them.
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/@\s]*:[^/@\s]*@/i.test(raw)) {
+    throw new Error(
+      `Remote Code: passwords in the ssh URL are not supported (they end up in logs). ` +
+        `Put the password in the plugin option "password" instead.`
+    )
+  }
+  const url = redactUrlUserinfo(raw)
   let parsed: URL
   try {
-    parsed = new URL(url)
+    parsed = new URL(raw)
   } catch {
     throw new Error(
       `Remote Code: could not parse the ssh URL "${url}". Expected something like ` +
@@ -468,7 +528,8 @@ function parseSshUrl(url: string): ParsedSshTarget {
     )
   }
 
-  const host = parsed.hostname
+  // WHATWG keeps IPv6 brackets in `hostname`; they are address syntax, not the host.
+  const host = parsed.hostname.replace(/^\[(.*)\]$/, "$1")
   if (host === "") {
     throw new Error(
       `Remote Code: the ssh URL "${url}" has no host. Expected "ssh://user@host:port".`
@@ -660,7 +721,7 @@ function parseSshTarget(command: string): ParsedSshTarget {
   const target = positionals[0]
   if (target === undefined) {
     throw new Error(
-      `Remote Code: no host found in the ssh command "${raw}". Expected something like ` +
+      `Remote Code: no host found in the ssh command "${redactUrlUserinfo(raw)}". Expected something like ` +
         `"ssh -p 2222 user@host", or use the structured form (host / port / user / key).`
     )
   }
@@ -679,7 +740,7 @@ function parseSshTarget(command: string): ParsedSshTarget {
 
   if (host === "") {
     throw new Error(
-      `Remote Code: could not parse the host out of "${target}" in the ssh command "${raw}". ` +
+      `Remote Code: could not parse the host out of "${redactUrlUserinfo(target)}" in the ssh command "${redactUrlUserinfo(raw)}". ` +
         `Expected "user@host" or "host".`
     )
   }
@@ -739,7 +800,7 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
   const structuredPort = readNumber(opts, OPTION_KEYS.port)
   const structuredUser = readString(opts, OPTION_KEYS.user)
   const structuredIdentity = readString(opts, OPTION_KEYS.identity)
-  const structuredPassword = readString(opts, OPTION_KEYS.password)
+  const structuredPassword = readSecret(opts, OPTION_KEYS.password)
   const agentHit = readRaw(opts, OPTION_KEYS.agentSocket)
   if (agentHit && (typeof agentHit.value !== "string" || !agentHit.value.trim() || agentHit.value.includes("\0"))) {
     throw new Error('Remote Code: "agentSocket" must be a non-empty local SSH-agent socket path.')
@@ -773,7 +834,8 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
     structuredIdentity !== undefined &&
     fromSsh.identity !== expandHome(structuredIdentity)
   ) {
-    conflicts.push(`identity file ("${fromSsh.identity}" vs "${structuredIdentity}")`)
+    // Never echo private-key paths.
+    conflicts.push("identity file (the -i path and the key option differ)")
   }
   if (conflicts.length > 0) {
     throw new Error(
@@ -843,6 +905,11 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
   const pool = resolvePool(opts["pool"])
 
   const activateIn = resolveActivateIn(readRaw(opts, OPTION_KEYS.activateIn)?.value)
+  const remoteAgentsHit = readRaw(opts, OPTION_KEYS.remoteAgentsMd)
+  const remoteAgentsMd = readBoolean(opts, OPTION_KEYS.remoteAgentsMd)
+  if (remoteAgentsHit !== undefined && remoteAgentsMd === undefined) {
+    throw new Error(`Remote Code: plugin option "${remoteAgentsHit.key}" must be true or false.`)
+  }
 
   // Not validated here on purpose: the remote platform is unknown until
   // `detect.ts` has probed it (drive-absolute for Windows, "/x" for POSIX).
@@ -867,6 +934,7 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
     timeout,
     pool,
     activateIn,
+    remoteAgentsMd: remoteAgentsMd ?? true,
   }
 }
 
@@ -878,14 +946,37 @@ export function loadConfig(options?: Record<string, unknown>): RemoteConfig | nu
  * prefix matching stays boundary-safe (`C:/a/b/` -> `C:/a/b`).
  */
 export function resolveActivateIn(raw: unknown): string[] {
+  // Malformed input must never widen to [] ("activate everywhere").
+  if (raw !== undefined && raw !== null && typeof raw !== "string" && !Array.isArray(raw)) {
+    throw new Error(`Remote Code: "activateIn" must be a directory path or an array of directory paths.`)
+  }
   const items = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw]
   const out: string[] = []
   for (const item of items) {
-    if (typeof item !== "string" || item.trim() === "") continue
-    const resolved = path.resolve(expandHome(item.trim()))
-    out.push(resolved.length > 1 ? resolved.replace(/[\\/]+$/, "") : resolved)
+    if (typeof item !== "string" || item.trim() === "" || item.includes("\0")) {
+      throw new Error(
+        `Remote Code: "activateIn" entries must be non-empty directory paths (got ${JSON.stringify(item) ?? String(item)}).`
+      )
+    }
+    out.push(trimTrailingSeparators(path.resolve(expandHome(item.trim()))))
   }
   return out
+}
+
+/** Drop trailing separators but keep roots intact: `/`, `C:\\`, `C:/`. */
+function trimTrailingSeparators(value: string): string {
+  if (/^[\\/]+$/.test(value)) return value.slice(0, 1)
+  if (/^[a-zA-Z]:[\\/]+$/.test(value)) return value.slice(0, 3)
+  return value.replace(/[\\/]+$/, "")
+}
+
+/** Resolve symlinks (`/tmp` vs `/private/tmp`); a missing path keeps its resolved spelling. */
+function realpathOrSelf(value: string): string {
+  try {
+    return fs.realpathSync.native(value)
+  } catch {
+    return value
+  }
 }
 
 /**
@@ -900,8 +991,8 @@ export function isWithinActivateIn(roots: string[], directory: string | undefine
   if (typeof directory !== "string" || directory.trim() === "") return false
 
   const fold = (value: string): string => {
-    const stripped = value.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "")
-    const resolved = path.resolve(stripped === "" ? value : stripped)
+    const stripped = trimTrailingSeparators(value.replace(/^\\\\\?\\/, ""))
+    const resolved = realpathOrSelf(path.resolve(stripped === "" ? value : stripped))
     return process.platform === "win32" ? resolved.toLowerCase() : resolved
   }
 
@@ -910,7 +1001,9 @@ export function isWithinActivateIn(roots: string[], directory: string | undefine
     const base = fold(root)
     if (target === base) return true
     const relative = path.relative(base, target)
-    if (relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)) return true
+    // `..foo` is a child named "..foo", not a parent reference.
+    const outside = relative === ".." || relative.startsWith(`..${path.sep}`)
+    if (relative !== "" && !outside && !path.isAbsolute(relative)) return true
   }
   return false
 }

@@ -42,6 +42,8 @@ const { hostname } = os
 const isWin = process.platform === "win32"
 const sessions = isWin ? "C:/Users/WIN11/.opencode/remote-sessions" : `${os.homedir()}/.opencode/remote-sessions`
 
+const base = { ssh: "ssh -p 2222 zxk@127.0.0.1" }
+
 /* ------------------------------- parsing -------------------------------- */
 
 await check("resolveActivateIn: absent -> empty (always active)", () => {
@@ -67,9 +69,22 @@ await check("resolveActivateIn: ~ is expanded", () => {
   assert.equal(out[0], path.join(os.homedir(), ".opencode", "remote-sessions"))
 })
 
-await check("resolveActivateIn: junk entries are dropped", () => {
-  const out = resolveActivateIn(["", "   ", 42, null, sessions])
-  assert.equal(out.length, 1)
+await check("resolveActivateIn: malformed input is rejected, never widened to everywhere", () => {
+  for (const raw of ["", "   ", [""], ["   "], [42], [null], [sessions, 42], 42, true, { dir: sessions }]) {
+    assert.throws(() => resolveActivateIn(raw), /activateIn/, JSON.stringify(raw))
+  }
+  assert.throws(() => loadConfig({ ...base, activateIn: "" }), /activateIn/)
+})
+
+await check("resolveActivateIn: roots keep their separator", () => {
+  assert.deepEqual(resolveActivateIn("/"), [path.resolve("/")])
+  if (isWin) {
+    assert.deepEqual(resolveActivateIn("C:\\"), ["C:\\"])
+    assert.equal(isWithinActivateIn(["C:\\"], "C:\\Users\\x"), true)
+    assert.equal(isWithinActivateIn(["C:/"], "D:/x"), false)
+  } else {
+    assert.equal(isWithinActivateIn(["/"], "/srv/x"), true)
+  }
 })
 
 /* ------------------------------ matching -------------------------------- */
@@ -126,9 +141,27 @@ await check("isWithinActivateIn: empty roots -> every directory is outside", () 
   assert.equal(isWithinActivateIn([], sessions), false)
 })
 
+await check("isWithinActivateIn: a child named ..foo is inside", () => {
+  assert.equal(isWithinActivateIn([sessions], `${sessions}/..foo`), true)
+  assert.equal(isWithinActivateIn([sessions], `${sessions}/..`), false)
+})
+
+await check("isWithinActivateIn: symlinked roots and directories are resolved", async () => {
+  if (isWin) return
+  const fs = await import("node:fs/promises")
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "activate-"))
+  try {
+    await fs.mkdir(path.join(dir, "real", "child"), { recursive: true })
+    await fs.symlink(path.join(dir, "real"), path.join(dir, "link"))
+    assert.equal(isWithinActivateIn([path.join(dir, "link")], path.join(dir, "real", "child")), true)
+    assert.equal(isWithinActivateIn([path.join(dir, "real")], path.join(dir, "link", "child")), true)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
 /* ------------------------------ config ---------------------------------- */
 
-const base = { ssh: "ssh -p 2222 zxk@127.0.0.1" }
 
 await check("loadConfig: activateIn defaults to []", () => {
   const config = loadConfig({ ...base })
@@ -157,6 +190,58 @@ await check("describeRemoteConfig: reports the scope, never the password", () =>
   )
   assert.match(scoped, /scope=/)
   assert.ok(!scoped.includes("hunter2"))
+})
+
+/* --------------------------- secret redaction --------------------------- */
+
+await check("ssh URL passwords never reach an error message, even when the URL is malformed", () => {
+  for (const ssh of ["ssh://alice:hunter2@host", "ssh://alice:hunter2@[bad", "ssh://alice:hunter2@host:99999"]) {
+    try {
+      loadConfig({ ssh })
+      assert.fail(`expected an error for ${ssh}`)
+    } catch (error) {
+      assert.ok(!error.message.includes("hunter2"), error.message)
+      assert.match(error.message, /passwords in the ssh URL/)
+    }
+  }
+  assert.throws(() => loadConfig({ ssh: "ssh 'ssh://a:hunter2@h" }), (error: Error) => !error.message.includes("hunter2"))
+})
+
+await check("ssh URL IPv6 hosts drop their brackets", () => {
+  const config = loadConfig({ ssh: "ssh://alice@[::1]:2222" })
+  assert.equal(config.host, "::1")
+  assert.equal(config.port, 2222)
+})
+
+await check("identity conflicts do not echo key paths", () => {
+  try {
+    loadConfig({ ssh: "ssh -i /secret/one user@h", key: "/secret/two" })
+    assert.fail("expected conflict")
+  } catch (error) {
+    assert.match(error.message, /identity file/)
+    assert.ok(!error.message.includes("/secret/"), error.message)
+  }
+})
+
+await check("passwords are used verbatim (not trimmed)", () => {
+  assert.equal(loadConfig({ host: "h", password: " pass word " }).password, " pass word ")
+})
+
+await check("redactSecrets removes passwords, key paths and URL userinfo", async () => {
+  const { redactSecrets } = await import("../dist/config.js")
+  const text = redactSecrets(
+    `ENOENT: open '${os.homedir()}/.ssh/id_test' (~/.ssh/id_test) pw=s3cret ssh://bob:pw@host`,
+    { key: "~/.ssh/id_test", password: "s3cret" }
+  )
+  assert.ok(!text.includes("id_test") && !text.includes("s3cret") && !text.includes("bob:pw@"), text)
+  assert.match(text, /<key file>/)
+  assert.match(text, /<password>/)
+})
+
+await check("remoteAgentsMd defaults on and can be disabled", () => {
+  assert.equal(loadConfig({ ...base }).remoteAgentsMd, true)
+  assert.equal(loadConfig({ ...base, remoteAgentsMd: false }).remoteAgentsMd, false)
+  assert.throws(() => loadConfig({ ...base, remoteAgentsMd: "maybe" }), /remoteAgentsMd/)
 })
 
 /* ------------------------- changed 3.0.1 defaults ------------------------ */

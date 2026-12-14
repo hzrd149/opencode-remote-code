@@ -1,7 +1,7 @@
 import fs from "fs/promises"
 import type { SFTPWrapper } from "ssh2"
 
-import { describeRemoteConfig, type RemoteConfig } from "./config.js"
+import { describeRemoteConfig, redactSecrets, type RemoteConfig } from "./config.js"
 import { createLogger } from "./log.js"
 import { createDialect } from "./platform/dialect.js"
 import { detectRemote } from "./platform/detect.js"
@@ -29,7 +29,7 @@ import {
 const MAX_AGENTS_MD_BYTES = 256 * 1024
 
 export async function createRemoteBackend(ctx: PluginContext, config: RemoteConfig) {
-    const logger = createLogger(config.debug)
+    const logger = createLogger(config.debug, config.logTag)
     await logger.log("Plugin loaded")
     await logger.log(describeRemoteConfig(config))
 
@@ -134,14 +134,14 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         )) !== null
 
       let agentsMd: string | undefined
-      try {
+      if (config.remoteAgentsMd) try {
         const stat = await remoteFs.stat(agentsPath)
         if (stat && stat.file && stat.size <= MAX_AGENTS_MD_BYTES) {
           const buf = await remoteFs.readFile(agentsPath)
           if (!buf.includes(0)) agentsMd = dialect.decode(buf).trim() || undefined
         }
       } catch (error) {
-        await logger.log(`AGENTS.md not loaded: ${(error as Error).message}`)
+        await logger.log(`AGENTS.md not loaded: ${redactSecrets((error as Error).message, config)}`)
       }
 
       await logger.log(
@@ -155,7 +155,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
             shellName: dialect.shellName,
             shellHint: dialect.promptHint(),
             isGitRepo,
+            target: `${config.user}@${config.host.includes(":") ? `[${config.host}]` : config.host}:${config.port}`,
             agentsMd,
+            agentsMdEnabled: config.remoteAgentsMd,
           })
         if (required && !applied) {
           throw new Error("Remote Code requires OpenCode 2.2.7+ instruction-source metadata (core/environment)")
@@ -177,7 +179,7 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
     } catch (error) {
       // A failed backend owns no registrations. Close transport and let the
       // caller decide whether this is a legacy setup failure or a blocked session.
-      await logger.log(`setup failed: ${(error as Error).message}`)
+      await logger.log(`setup failed: ${redactSecrets((error as Error).message, config)}`)
       await sshPool?.close().catch(() => {})
       throw error
     }
