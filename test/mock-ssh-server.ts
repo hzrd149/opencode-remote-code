@@ -55,6 +55,11 @@ export interface MockServerOptions {
   virtualExecPaths?: boolean
   /** POSIX exec: pipe the channel into the child's stdin (default: stdin ignored). */
   pipeStdin?: boolean
+  /**
+   * Like sshd `MaxSessions`: refuse a session channel ("administratively
+   * prohibited") while a connection already has this many open. Default: no limit.
+   */
+  maxSessions?: number
   verbose?: boolean
 }
 
@@ -874,6 +879,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
     driveDir,
     virtualExecPaths = false,
     pipeStdin = false,
+    maxSessions = Infinity,
     verbose = Boolean(process.env.MOCK_SSH_VERBOSE),
   } = options
 
@@ -906,20 +912,30 @@ export async function startMockServer(options: MockServerOptions = {}) {
     authFailures: 0,
     execs: 0,
     sftpSessions: 0,
+    /** Session channels refused because of `maxSessions`. */
+    refusedSessions: 0,
+    /** Most session channels ever open at once on one connection. */
+    peakSessionsPerConnection: 0,
     /** Names of `signal` channel requests received ("TERM", "KILL", …). */
     signals: [] as string[],
+    /** Currently open client connections. */
+    get activeConnections() { return clients.size },
     get pathViolations() { return pathMap.blocked.length },
     get blockedPaths() { return pathMap.blocked.slice() },
   }
 
   const clients = new Set<Connection>()
   const children = new Set<ChildProcess>()
+  /** Server ends of the live SFTP channels (see `closeSftpChannels()`). */
+  const sftpChannels = new Set<{ end(): void }>()
 
   const server = new Server(
     { hostKeys: [hostKey], ident: "OpenSSH_9.6-mock" },
     (client) => {
       clients.add(client)
       stats.connections++
+      // Like sshd (TCP_NODELAY): no Nagle/delayed-ACK stalls on small replies.
+      ;(client as unknown as { setNoDelay?: (v: boolean) => void }).setNoDelay?.(true)
       log("client connected")
 
       client
@@ -949,8 +965,21 @@ export async function startMockServer(options: MockServerOptions = {}) {
         })
         .on("ready", () => {
           log("client authenticated")
+          let openSessions = 0
           client.on("session", (accept, reject) => {
+            if (openSessions >= maxSessions) {
+              stats.refusedSessions++
+              log(`refusing session channel (${openSessions} open, maxSessions=${maxSessions})`)
+              return reject()
+            }
             const session = accept()
+            openSessions++
+            stats.peakSessionsPerConnection = Math.max(stats.peakSessionsPerConnection, openSessions)
+            let sessionOpen = true
+            session.on("close", () => {
+              if (sessionOpen) openSessions--
+              sessionOpen = false
+            })
 
             session.on("pty", (acceptPty) => acceptPty())
             session.on("window-change", (acceptWindow) => acceptWindow && acceptWindow())
@@ -1001,7 +1030,10 @@ export async function startMockServer(options: MockServerOptions = {}) {
             session.on("sftp", (acceptSftp) => {
               stats.sftpSessions++
               log("sftp session opened")
-              attachSftp(acceptSftp(), { pathMap, log })
+              const sftp = acceptSftp()
+              sftpChannels.add(sftp)
+              sftp.on("close", () => sftpChannels.delete(sftp))
+              attachSftp(sftp, { pathMap, log })
             })
           })
         })
@@ -1082,6 +1114,17 @@ export async function startMockServer(options: MockServerOptions = {}) {
     knownHostsLine,
     /** File containing `knownHostsLine`; pass as `-o UserKnownHostsFile=…`. */
     knownHostsFile,
+    /** Close every SFTP channel from the server side; the connections stay up. */
+    closeSftpChannels() {
+      for (const sftp of sftpChannels) {
+        try {
+          sftp.end()
+        } catch {
+          /* ignore */
+        }
+      }
+      sftpChannels.clear()
+    },
     /** Drop every client connection (no exit status) but keep listening. */
     dropConnections() {
       for (const client of clients) {
@@ -1276,6 +1319,9 @@ function rewriteVirtualProjectPaths(script, pathMap) {
   return out
 }
 
+/** First line of the plugin's stdin bootstrap (`STDIN_BOOTSTRAP_MARKER` in src/platform/dialect-windows.ts). */
+const STDIN_BOOTSTRAP_MARKER = "# remote-code: script on stdin"
+
 /** Write a script to a fresh UTF-8-with-BOM .ps1 file under `stagingDir`. */
 let stagedCounter = 0
 async function stageScript(stagingDir, script, staged) {
@@ -1329,30 +1375,40 @@ function runExecWindows(stream, command, ctx) {
       if (typeof script !== "string" || script.trim() === "") {
         throw new Error(`could not decode an executable script from: ${String(command).slice(0, 120)}`)
       }
+
+      // Oversized scripts: the plugin's stdin bootstrap. Run that bootstrap
+      // for real under PowerShell and feed it the (path-rewritten) payload.
+      if (parsed.source === "encoded" && script.includes(STDIN_BOOTSTRAP_MARKER)) {
+        const chunks: Buffer[] = []
+        await new Promise<void>((resolve) => {
+          stream.on("data", (d: Buffer) => chunks.push(d))
+          stream.once("end", () => resolve())
+        })
+        let payload = Buffer.from(Buffer.concat(chunks).toString("ascii").trim(), "base64").toString("utf8")
+        if (virtualExecPaths) payload = rewriteVirtualProjectPaths(payload, pathMap)
+        log(`exec (windows): stdin bootstrap with a ${payload.length}-char script`)
+        return {
+          args: ["-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+          stdin: `${Buffer.from(payload, "utf8").toString("base64")}\n`,
+          file: undefined,
+        }
+      }
       if (virtualExecPaths) script = rewriteVirtualProjectPaths(script, pathMap)
 
       const file = await stageScript(stagingDir, script, staged)
-      return file
+      return { args: ["-File", file], stdin: undefined, file }
     })
-    .then((file) => {
+    .then(({ args, stdin, file }) => {
       let child
       try {
         child = spawn(
           powershellPath,
-          [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            file,
-          ],
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args],
           {
             cwd: rootDir,
             env: { ...process.env, TERM: "dumb" },
             windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
           }
         )
       } catch (err) {
@@ -1360,6 +1416,10 @@ function runExecWindows(stream, command, ctx) {
       }
 
       children.add(child)
+      if (stdin !== undefined) {
+        child.stdin.on("error", () => {})
+        child.stdin.end(stdin)
+      }
 
       child.stdout.on("data", (chunk) => {
         try {
@@ -1388,11 +1448,13 @@ function runExecWindows(stream, command, ctx) {
       child.on("close", (code, signal) => {
         children.delete(child)
         const exitCode = typeof code === "number" ? code : signal ? 128 : 0
-        // Staged scripts are throwaway; the plugin's own cleanup does the same.
-        fsp.rm(file, { force: true }).then(
-          () => staged.delete(file),
-          () => {}
-        )
+        // Staged scripts are throwaway.
+        if (file !== undefined) {
+          fsp.rm(file, { force: true }).then(
+            () => staged.delete(file),
+            () => {}
+          )
+        }
         try {
           stream.exit(exitCode)
           stream.end()

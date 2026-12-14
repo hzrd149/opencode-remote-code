@@ -49,12 +49,15 @@ Never log passwords or private-key paths.
 - Keep the root `index.js` shim: local plugin discovery needs it.
 - Tool registration callbacks are synchronous; tool execution may be async.
   Cleanup must dispose registrations and close SSH pools.
-- Windows scripts use UTF-16LE base64 `-EncodedCommand`, with oversized scripts
-  staged over SFTP and removed in `finally`. Do not indent user script bodies:
+- Windows scripts use UTF-16LE base64 `-EncodedCommand`; oversized scripts go
+  over stdin (`StagedScript.stdin`) to a fixed bootstrap. Do not indent user script bodies:
   PowerShell here-string terminators must remain at column zero.
 - Preserve PowerShell's plain-stderr catch, native exit-code propagation and
   absence of a trailing `exit 0` (which can discard formatted output on PS 5.1).
 - SSH channel `close`/`error` handlers belong on the channel, not `stream.stderr`.
+- One multiplexed SSH connection per pool carries every exec channel and one
+  persistent SFTP session; `withSftp` callers share that `SFTPWrapper`, so they
+  must not `end()` it or leave listeners on it.
 - Patch delete hunks currently empty files rather than unlinking them. Treat a
   change to this behaviour as a separate functional change.
 - Concurrent sessions share mirror namespaces; session startup clears the mirror.

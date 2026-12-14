@@ -38,7 +38,7 @@ Use these canonical names. Compatibility aliases are listed in
 | `ignore` | `[]` | Extra directory names to exclude from traversal |
 | `limits` | See below | Search, traversal, and shell budgets |
 | `timeout` | `120000` ms | Default shell timeout; overrides `limits.shellTimeout` |
-| `pool` | `{ "command": 3, "file": 4, "stagger": 0 }` | Command/file connection counts and handshake stagger in milliseconds |
+| `pool` | `{ "command": 3, "file": 4, "stagger": 0 }` | Legacy sizing. Commands and file operations share one multiplexed SSH connection; the larger of `command`/`file` caps the extra connections opened only when the server refuses more channels (`MaxSessions`). `stagger` is ignored |
 
 ### Activation scope
 

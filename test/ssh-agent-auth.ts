@@ -1,8 +1,8 @@
 // Isolated real-agent integration: never connects to or modifies the user's agent.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { fileURLToPath } from "node:url"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import ssh2 from "ssh2"
 import { loadConfig } from "../dist/config.js"
@@ -26,9 +26,9 @@ for (const tool of ["ssh-agent", "ssh-add", "ssh-keygen"]) {
   catch { console.log(`SKIP real SSH-agent integration (${tool} unavailable)`); process.exit(0) }
 }
 
-const root = fileURLToPath(new URL("../tmp_test_artifacts/", import.meta.url))
-mkdirSync(root, { recursive: true })
-const dir = mkdtempSync(path.join(root, "auth-"))
+// Unix socket paths are capped at ~104-108 bytes; a deep checkout (worktrees)
+// would overflow it, so the agent socket lives under a short temp dir.
+const dir = mkdtempSync(path.join(os.tmpdir(), "oc-auth-"))
 const socket = path.join(dir, "agent")
 const key = path.join(dir, "key")
 const env = { ...process.env, SSH_AUTH_SOCK: socket }
@@ -94,14 +94,14 @@ try {
   }
   process.env.SSH_AUTH_SOCK = path.join(dir, "missing")
   await connect({ agentSocket: socket })
-  assert.equal(signatures, 2, "both pools must prove possession via agent signatures")
+  assert.equal(signatures, 1, "the single multiplexed connection proves possession once via an agent signature")
   assert.equal(forwards, 0)
   console.log("PASS explicit agent socket overrides environment; signed exec and SFTP, no forwarding")
 
   process.env.SSH_AUTH_SOCK = socket
   await connect({})
-  assert.equal(signatures, 4)
-  console.log("PASS SSH_AUTH_SOCK default authenticates both pools")
+  assert.equal(signatures, 2)
+  console.log("PASS SSH_AUTH_SOCK default authenticates the connection")
 
   allowKey = false
   await assert.rejects(createSSHPool(config({})), /SSH-agent authentication failed.*server authorizes/)
