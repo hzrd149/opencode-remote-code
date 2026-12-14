@@ -33,8 +33,6 @@ export interface StagedScript {
   stdin?: string
   /** Must be awaited after the command ran, when present (temp script cleanup). */
   cleanup?: () => Promise<void>
-  /** Bytes to pipe to the command's stdin (e.g. a script too long for the command line). */
-  stdin?: string
 }
 
 /** No longer used by any dialect (oversized Windows scripts go over stdin); accepted for compatibility. */
