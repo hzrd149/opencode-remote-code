@@ -33,6 +33,7 @@ import fs from "node:fs"
 import fsp from "node:fs/promises"
 import path from "node:path"
 import { spawn } from "node:child_process"
+import net from "node:net"
 import { fileURLToPath } from "node:url"
 import ssh2 from "ssh2"
 import type { Connection } from "ssh2"
@@ -60,6 +61,12 @@ export interface MockServerOptions {
    * prohibited") while a connection already has this many open. Default: no limit.
    */
   maxSessions?: number
+  /**
+   * Like sshd `AllowTcpForwarding`: accept `direct-tcpip` channels (the client's
+   * `forwardOut()`, i.e. this server acting as a ProxyJump hop) and pipe them
+   * to the requested host:port. Default false.
+   */
+  allowTcpForwarding?: boolean
   verbose?: boolean
 }
 
@@ -880,6 +887,7 @@ export async function startMockServer(options: MockServerOptions = {}) {
     virtualExecPaths = false,
     pipeStdin = false,
     maxSessions = Infinity,
+    allowTcpForwarding = false,
     verbose = Boolean(process.env.MOCK_SSH_VERBOSE),
   } = options
 
@@ -916,6 +924,10 @@ export async function startMockServer(options: MockServerOptions = {}) {
     refusedSessions: 0,
     /** Most session channels ever open at once on one connection. */
     peakSessionsPerConnection: 0,
+    /** `direct-tcpip` channels accepted (forwardOut through this server). */
+    forwards: 0,
+    /** `direct-tcpip` channels refused (forwarding disabled or target unreachable). */
+    refusedForwards: 0,
     /** Names of `signal` channel requests received ("TERM", "KILL", …). */
     signals: [] as string[],
     /** Currently open client connections. */
@@ -965,6 +977,27 @@ export async function startMockServer(options: MockServerOptions = {}) {
         })
         .on("ready", () => {
           log("client authenticated")
+          client.on("tcpip", (accept, reject, info) => {
+            if (!allowTcpForwarding) {
+              stats.refusedForwards++
+              return reject()
+            }
+            const socket = net.connect(info.destPort, info.destIP)
+            socket.once("error", () => {
+              stats.refusedForwards++
+              reject()
+            })
+            socket.once("connect", () => {
+              socket.removeAllListeners("error")
+              stats.forwards++
+              const channel = accept()
+              socket.on("error", () => channel.destroy())
+              channel.on("error", () => socket.destroy())
+              channel.pipe(socket).pipe(channel)
+              channel.on("close", () => socket.destroy())
+              socket.on("close", () => channel.destroy())
+            })
+          })
           let openSessions = 0
           client.on("session", (accept, reject) => {
             if (openSessions >= maxSessions) {

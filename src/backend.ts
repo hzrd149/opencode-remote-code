@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { SFTPWrapper } from "ssh2"
 
 import { describeRemoteConfig, redactSecrets, type RemoteConfig } from "./config.js"
@@ -5,7 +6,7 @@ import { createLogger } from "./log.js"
 import { createDialect } from "./platform/dialect.js"
 import { detectRemote } from "./platform/detect.js"
 import { createRemoteFs } from "./remote/fs.js"
-import { createSSHPool, type SSHPool } from "./ssh-pool.js"
+import { acquireSharedPool, createSSHPool, sharedPoolKey, type SSHPool } from "./ssh-pool.js"
 import { createEditTool } from "./tools/edit.js"
 import { createGlobTool } from "./tools/glob.js"
 import { createGrepTool } from "./tools/grep.js"
@@ -37,7 +38,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
     // ---------------------------------------------------------------------
     let sshPool: SSHPool | undefined
     try {
-      sshPool = await createSSHPool(config)
+      // Sessions (and debug subagents) to the same target share one SSH
+      // connection — and with it one ProxyJump chain / ProxyCommand process.
+      sshPool = await acquireSharedPool(transportKey(config), () => createSSHPool(config))
 
       const detected = await detectRemote(
         {
@@ -60,7 +63,7 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
 
       // File tools read and write directly over SFTP, in memory: there is no
       // local mirror (and so nothing on the local disk to wipe, leak or go
-      // stale). `config.mirrorRoot` is accepted for compatibility but unused.
+      // stale).
 
       // The only place the shell dialect is needed: staged scripts for oversized
       // PowerShell payloads go through SFTP, so `deps` is wired here.
@@ -169,6 +172,26 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
       await sshPool?.close().catch(() => {})
       throw error
     }
+}
+
+/**
+ * Shared-pool identity: `sharedPoolKey` (endpoint, credentials, `-o` options,
+ * pool limits) plus everything ssh config and proxies contribute to how the
+ * connection is made. Secrets only enter as part of a SHA-256 digest.
+ */
+export function transportKey(config: RemoteConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const extra = {
+    identityFiles: config.identityFiles ?? [],
+    identitiesOnly: config.identitiesOnly ?? null,
+    passphrase: config.passphrase ?? null,
+    agentDisabled: config.agentDisabled ?? false,
+    proxyJump: config.proxyJump ?? [],
+    proxyCommand: config.proxyCommand ?? null,
+    // The agent socket matters whenever ssh-config identities may use it.
+    agentSocket: config.agentSocket ?? env["SSH_AUTH_SOCK"] ?? null,
+  }
+  const digest = createHash("sha256").update(JSON.stringify(extra)).digest("hex").slice(0, 16)
+  return `${sharedPoolKey(config, env)}~${digest}`
 }
 
 /** `realpath` over a pooled SFTP session — the probe detection needs first. */

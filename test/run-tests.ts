@@ -122,6 +122,8 @@ const UNIT_SUITES = [
   { script: "runtime-subagent.ts", label: "remote subagent / session-move tools suite", slow: false },
   { script: "ssh-agent-auth.ts", label: "SSH-agent authentication suite", slow: false },
   { script: "known-hosts.ts", label: "host-key verification suite", slow: false },
+  { script: "ssh-config.ts", label: "ssh config / auth selection suite", slow: false },
+  { script: "ssh-proxy.ts", label: "ProxyJump / ProxyCommand / shared transport suite", slow: false },
   { script: "ssh-pool-exec.ts", label: "ssh-pool exec/SFTP reliability suite", slow: false },
   { script: "ssh-pool-mux.ts", label: "ssh-pool multiplexing suite", slow: false },
   { script: "system-prompt.ts", label: "remote context suite", slow: false },
