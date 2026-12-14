@@ -58,6 +58,84 @@ const deletedSnapshot = deletion.snapshot()
 await deletion.forget("deleted")
 assert.equal(deletedClosed, 1)
 await assert.rejects(deletion.route(deletedSnapshot, "deleted", local, remote), /Target changed/)
-await assert.rejects(deletion.route(deletion.snapshot(), "deleted", local, remote), /blocked/)
+// forget() drops the entry instead of keeping it in memory forever.
+assert.equal(deletion.status("deleted"), "local")
+assert.equal(deletion.snapshot().has("deleted"), false)
+assert.equal(await deletion.forget("never-seen"), false)
 await deletion.close()
-console.log("PASS runtime router: session isolation, failures, stale snapshots, disconnect, active calls, restart markers, cleanup")
+
+// C4: a disconnect in flight blocks the session and rejects a concurrent connect;
+// the late disconnect can neither revert a newer state nor leak a new pool.
+{
+  const marks = new Map()
+  const race = new RuntimeRouter(async (id, remote, meta) => { if (remote) marks.set(id, meta ?? true); else marks.delete(id) })
+  let opened = 0, closedRace = 0, releaseClose
+  await race.connect("s", async () => { opened++; return { close: () => new Promise(resolve => { releaseClose = () => { closedRace++; resolve() } }) } }, { host: "h", port: 22, user: "u" })
+  assert.deepEqual(marks.get("s"), { host: "h", port: 22, user: "u" })
+  const disconnecting = race.disconnect("s")
+  await Promise.resolve()
+  assert.equal(race.status("s"), "failed")
+  assert.equal(race.busy("s"), true)
+  await assert.rejects(race.route(race.snapshot(), "s", local, remote), /blocked/)
+  await assert.rejects(race.connect("s", open), /in progress/)
+  await assert.rejects(race.disconnect("s"), /in progress/)
+  const closing = race.close()
+  let closeDone = false
+  closing.then(() => { closeDone = true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(closeDone, false, "close() must await an in-flight disconnect")
+  releaseClose()
+  assert.equal(await disconnecting, true)
+  await closing
+  assert.equal(opened, 1)
+  assert.equal(closedRace, 1)
+  assert(!marks.has("s"))
+}
+
+// A failing close() still completes the disconnect; a failing marker removal keeps it blocked.
+{
+  let failMark = false
+  const fragile = new RuntimeRouter(async (_id, remote) => { if (!remote && failMark) throw Error("storage down") })
+  await fragile.connect("a", async () => ({ close: async () => { throw Error("close failed") } }))
+  assert.equal(await fragile.disconnect("a"), true)
+  assert.equal(fragile.status("a"), "local")
+  await fragile.connect("b", open)
+  failMark = true
+  await assert.rejects(fragile.disconnect("b"), /storage down/)
+  assert.equal(fragile.status("b"), "failed")
+  failMark = false
+  await fragile.disconnect("b")
+  assert.equal(fragile.status("b"), "local")
+  assert.equal(await fragile.disconnect("never"), false)
+  await fragile.close()
+}
+
+// C3 support: block() only affects idle local sessions and carries a reason; release() keeps the marker.
+{
+  const marks = new Set()
+  const lineage = new RuntimeRouter(async (id, remote) => { if (remote) marks.add(id); else marks.delete(id) })
+  await lineage.connect("parent", open)
+  assert.equal(lineage.block("parent", "x"), false)
+  assert.equal(lineage.block("fork", "forked from remote session parent"), true)
+  await assert.rejects(lineage.route(lineage.snapshot(), "fork", local, remote), /forked from remote session parent.*blocked/)
+  let releasedClosed = 0
+  await lineage.connect("moved", async () => ({ close: async () => { releasedClosed++ } }))
+  assert.equal(await lineage.release("moved", "session moved"), true)
+  assert.equal(releasedClosed, 1)
+  assert.equal(lineage.status("moved"), "failed")
+  assert(marks.has("moved"), "release keeps the fail-closed marker")
+  assert.equal(await lineage.release("unknown", "x"), false)
+  // A connect cancelled by forget() while opening closes its own connection.
+  let finish, cancelledClosed = 0
+  const opening = lineage.connect("cancel", () => new Promise(resolve => { finish = resolve }))
+  await Promise.resolve()
+  const forgetting = lineage.forget("cancel")
+  finish({ close: async () => { cancelledClosed++ } })
+  await assert.rejects(opening, /cancelled/)
+  assert.equal(await forgetting, true)
+  assert.equal(cancelledClosed, 1)
+  assert.equal(lineage.status("cancel"), "local")
+  assert(!marks.has("cancel"))
+  await lineage.close()
+}
+console.log("PASS runtime router: session isolation, failures, stale snapshots, serialized disconnect, active calls, restart markers, lineage blocks, cleanup")

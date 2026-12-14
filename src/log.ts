@@ -25,24 +25,33 @@ export interface Logger {
   enabled: boolean
 }
 
-export function createLogger(enabled: boolean): Logger {
+/**
+ * `tag` (e.g. a runtime session ID) prefixes every line: the log is shared by
+ * every session and every plugin instance.
+ */
+export function createLogger(enabled: boolean, tag?: string): Logger {
   /** `~/.opencode` does not necessarily exist yet (custom mirror, first run). */
-  let dirReady = false
+  let fileReady = false
 
-  return {
+  const logger: Logger = {
     file: LOG_FILE,
     enabled,
 
     async log(msg: string): Promise<void> {
-      if (!enabled) return
-      if (!dirReady) {
+      // Read the live flag: callers toggle `enabled` after creation.
+      if (!logger.enabled) return
+      if (!fileReady) {
         // Without this the append fails with ENOENT and the log silently stays
-        // empty — the worst possible failure mode for a debugging aid.
-        await fs.promises.mkdir(LOG_DIR, { recursive: true }).catch(() => {})
-        dirReady = true
+        // empty — the worst possible failure mode for a debugging aid. Remote
+        // paths and output may be sensitive: keep both private to the user.
+        await fs.promises.mkdir(LOG_DIR, { recursive: true, mode: 0o700 }).catch(() => {})
+        await fs.promises.appendFile(LOG_FILE, "", { mode: 0o600 }).catch(() => {})
+        await fs.promises.chmod(LOG_FILE, 0o600).catch(() => {})
+        fileReady = true
       }
-      const line = `[${new Date().toISOString()}] ${msg}\n`
-      await fs.promises.appendFile(LOG_FILE, line).catch(() => {})
+      const line = `[${new Date().toISOString()}]${tag ? ` [${tag}]` : ""} ${msg}\n`
+      await fs.promises.appendFile(LOG_FILE, line, { mode: 0o600 }).catch(() => {})
     },
   }
+  return logger
 }

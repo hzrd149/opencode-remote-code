@@ -152,6 +152,12 @@ try {
   assert.equal(defaults.user, os.userInfo().username)
   assert.equal(defaults.workdir, "/")
   assert.match((await command(a, { action: "tool", args: { path: "sentinel" } })).content, /REMOTE ONLY/)
+  // A fork copies the remote transcript: it must fail closed, never run locally.
+  const fork = (await request(`/api/session/${a}/fork`, {})).data.id
+  assert.match((await command(fork, { action: "tool", args: { path: "sentinel" } })).error, /forked from remote session.*blocked/)
+  assert.equal((await command(fork, { action: "status" })).phase, "failed")
+  await request(`/api/session/${fork}/command`, { name: "remote", text: "disconnect" })
+  assert.match((await command(fork, { action: "tool", args: { path: "sentinel" } })).content, /LOCAL ONLY/)
   await request(`/api/session/${a}/command`, { name: "remote", text: "disconnect" })
   for (const [text, error] of [
     ["connect host --unknown value", /Unknown option/],
@@ -170,7 +176,7 @@ try {
   assert.equal((await command(a, { action: "status" })).workdir, "/path with spaces")
   assert.match((await command(a, { action: "tool", args: { path: "quoted" } })).content, /QUOTED REMOTE/)
   await request(`/api/session/${a}/command`, { name: "remote", text: "disconnect" })
-  console.log("PASS runtime real host: validated model/tool pipeline (all seven remote tools and local delegation), RPC, session isolation, stale calls, failure isolation, disconnect, shell-style connect arguments")
+  console.log("PASS runtime real host: validated model/tool pipeline (all seven remote tools and local delegation), RPC, session isolation, stale calls, failure isolation, disconnect, forks fail closed, shell-style connect arguments")
 } finally {
   const exit = child.exitCode === null ? once(child, "exit") : Promise.resolve()
   child.kill("SIGTERM")
