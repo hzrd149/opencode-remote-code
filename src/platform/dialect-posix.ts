@@ -75,6 +75,7 @@ export function createPosixDialect(opts: DialectCreateOptions = {}): RemoteDiale
   }
 
   const loginIsCsh = CSH_SHELLS.has(login)
+  const loginIsFish = login === "fish"
 
   return {
     id: "posix-sh",
@@ -84,6 +85,9 @@ export function createPosixDialect(opts: DialectCreateOptions = {}): RemoteDiale
       const inner = buildPosixScript(script, execOpts.cwd)
       if (wrapper === undefined) return { command: inner }
       let quoted = quoteShell(inner)
+      // fish treats `\\` and `\'` as escapes even inside single quotes, so every
+      // backslash must be doubled to reach /bin/sh verbatim.
+      if (loginIsFish) quoted = `'${inner.replace(/\\/g, "\\\\").replace(/'/g, "'\"'\"'")}'`
       // csh/tcsh: an unescaped newline inside quotes is an "Unmatched '" error.
       if (loginIsCsh) quoted = quoted.replace(/\n/g, "\\\n")
       return { command: `exec ${quoteShell(wrapper)} -c ${quoted}` }

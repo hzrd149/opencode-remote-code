@@ -160,6 +160,13 @@ await check("posix: non-POSIX login shell (fish) is wrapped in /bin/sh and repor
   if (canRunSh) assert.equal(runSh(staged.command).stdout, "x\n")
 })
 
+await check("posix: fish login shell gets backslashes doubled inside the single quotes", async () => {
+  const d = createDialect("posix", { loginShell: "/usr/bin/fish" })
+  const staged = await d.buildCommand("printf 'a\\\\b\\n'")
+  // fish turns `\\` into `\` inside single quotes, so the doubled form reaches sh verbatim.
+  assert.ok(staged.command.includes("printf '\"'\"'a\\\\\\\\b\\\\n'\"'\"''"), JSON.stringify(staged.command))
+})
+
 await check("posix: csh login shell gets backslash-escaped newlines inside the quotes", async () => {
   const d = createDialect("posix", { loginShell: "/bin/tcsh" })
   assert.equal(d.shellName, "sh")
