@@ -455,14 +455,14 @@ async function main() {
     const h = setup()
     const out = await h.tools.glob.execute({ pattern: "*.ts", path: "/home/u/other" }, CALL)
     assert.deepEqual(summary(h.asserts), ["external_directory:/home/u/other/*", "glob:*.ts"])
-    assert.match(out.content, /x\.ts/)
+    assert.match(String(out.content), /x\.ts/)
   })
 
   await check("grep: asserts grep with the pattern", async () => {
     const h = setup()
     const out = await h.tools.grep.execute({ pattern: "const" }, CALL)
     assert.deepEqual(summary(h.asserts), ["grep:const"])
-    assert.match(out.content, /a\.ts/)
+    assert.match(String(out.content), /a\.ts/)
   })
 
   await check("grep: search dir through an in-root symlink is external", async () => {

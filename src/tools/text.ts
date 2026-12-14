@@ -6,14 +6,16 @@
  * Windows file silently rewrote its line endings. The policy now lives here and
  * is applied by all three tools:
  *
- *  - `edit`   → detect the ending of the *original* content, write back with it.
- *  - `write`  → same for an existing file; a brand-new file gets `"\n"`.
+ *  - `edit`   → native matching on LF-normalised content; each replacement
+ *               takes the ending of the text it replaces (see `edit.ts`).
+ *  - `write`  → an existing file keeps its dominant ending; a new file gets `"\n"`.
  *  - `patch`  → the incoming patch is parsed as LF, hunks are applied to the LF
  *               form of each target file, and the result is re-encoded with that
  *               file's own ending (new files get `"\n"`).
  *
- * Unified-diff *previews* are always generated from `normalizeToLf()` text — a
- * preview is for humans, so it must not carry `\r` (see `write.ts`/`edit.ts`).
+ * Unified-diff *previews* are generated from `normalizeToLf()` text — a
+ * preview is for humans, so it must not carry `\r` — except for an edit that
+ * only changes line endings, which an LF diff would hide (`editDiff`).
  */
 
 export type LineEnding = "\n" | "\r\n"
