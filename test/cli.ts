@@ -29,7 +29,15 @@ assert.equal(quoted.workdir, "/path with spaces")
 assert.equal(quoted.agentSocket, "/agent socket")
 assert.deepEqual(splitArguments(`a\\ b 'literal $HOME $(id)' "C:\\Users\\alice" '' ab"cd"`),
   ["a b", "literal $HOME $(id)", "C:\\Users\\alice", "", "abcd"])
-for (const text of ["'unfinished", '"unfinished', "trailing\\"]) assert.throws(() => splitArguments(text), /quote|escape/)
+for (const text of ["'unfinished", '"unfinished', '"ends in escaped quote\\"']) assert.throws(() => splitArguments(text), /quote/)
+// Backslashes are literal except before whitespace or a quote: unquoted Windows paths survive.
+assert.deepEqual(splitArguments(String.raw`--agent-socket \\.\pipe\openssh-ssh-agent --key C:\Users\me\.ssh\id_ed25519`),
+  ["--agent-socket", String.raw`\\.\pipe\openssh-ssh-agent`, "--key", String.raw`C:\Users\me\.ssh\id_ed25519`])
+// A trailing backslash stays literal; quote a drive root that is followed by more arguments.
+assert.deepEqual(splitArguments(`"\\\\server\\share\\x" 'C:\\' trailing\\ C:\\`),
+  ["\\\\server\\share\\x", "C:\\", "trailing C:\\"])
+assert.deepEqual(splitArguments(String.raw`it\'s "say \"hi\"" a\"b`), ["it's", 'say "hi"', 'a"b'])
+assert.deepEqual(splitArguments("one\\\ntwo"), ["onetwo"])
 for (const text of ["host:22", "[::1]:22", "[abcd]", "host --workdir", "host --unknown x", "host --session ses_test", "host --key k --agent-socket a"]) {
   assert.throws(() => parseArguments(splitArguments(text), false), undefined, text)
 }
