@@ -107,12 +107,12 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 20))
   const cleanup = await setupRuntime(fake.ctx as never)
   try {
     await assert.rejects(fake.call("read", "ses_remote"), /restored after a restart; last target alice@prod-1:2222.*blocked/)
-    assert.deepEqual(await fake.call("read", "ses_local"), { content: "LOCAL read" })
+    assert.deepEqual(await fake.call("read", "ses_local"), { content: "LOCAL read", output: {} }, "native local results pass through untouched")
     await assert.rejects(fake.call("shell", "ses_fork"), /forked from remote session ses_remote.*--port 2222 --workdir \/srv\/app.*blocked/)
     assert.deepEqual(fake.storage.get("runtime/session/ses_fork"), meta, "fork inherits non-secret target metadata")
     await assert.rejects(fake.call("edit", "ses_child"), /child of remote session ses_remote/)
     await assert.rejects(fake.call("edit", "ses_grandchild"), /child of remote session ses_child/)
-    assert.deepEqual(await fake.call("read", "ses_localfork"), { content: "LOCAL read" })
+    assert.deepEqual(await fake.call("read", "ses_localfork"), { content: "LOCAL read", output: {} })
 
     // The prompt of a blocked session carries no local environment.
     const system = [{ type: "text", text: "Local workspace: /home/me", metadata: { experimental: { instructions: [{ key: "core/environment", text: "Local workspace: /home/me" }] } } }]
@@ -130,7 +130,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 
     // Explicit disconnect makes a fork local, and that survives the lineage check.
     await fake.command("ses_fork", "disconnect")
-    assert.deepEqual(await fake.call("read", "ses_fork"), { content: "LOCAL read" })
+    assert.deepEqual(await fake.call("read", "ses_fork"), { content: "LOCAL read", output: {} })
     assert.equal(fake.storage.has("runtime/session/ses_fork"), false)
     assert.equal(fake.storage.get("runtime/local/ses_fork"), true)
 
@@ -185,7 +185,7 @@ console.log("PASS runtime lineage: restored, forked, child and moved sessions fa
       assert.ok(!result.error.includes("secret-key") && !result.error.includes("missing-key") && !result.error.includes("global-secret"), result.error)
       assert.equal((await fake.rpc("status", { sessionID: "ses_v" }) as { phase: string }).phase, "local", JSON.stringify(target))
       assert.equal(fake.storage.has("runtime/session/ses_v"), false)
-      assert.deepEqual(await fake.call("read", "ses_v"), { content: "LOCAL read" })
+      assert.deepEqual(await fake.call("read", "ses_v"), { content: "LOCAL read", output: {} })
     }
     await assert.rejects(fake.command("ses_v", "disconnect --help").then(() => { throw new Error("help shown") }), /help shown/)
     assert.match(fake.synthetic.at(-1)!.text, /Usage: \/remote connect/)

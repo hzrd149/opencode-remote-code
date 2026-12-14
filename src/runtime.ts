@@ -311,12 +311,12 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         if (!original) continue // Builtins may arrive after setup; transforms replay.
         native.add(name)
         editor.update(name, tool => {
-          // The shared router returns native results locally, but remote tools
-          // supply rendered content/metadata, not the builtin's structured output.
-          // Retaining its output codec makes Core reject successful remote calls
-          // after they have already executed (including writes).
-          // Shell supplies the native structured result for Core's shell hooks.
-          if (name !== "shell") delete tool.output
+          // Remote tools return the native structured output (validated by the
+          // builtin's codec), so local and remote results share one shape. grep
+          // cannot: native's output needs byte offsets/submatches the remote
+          // search does not produce, so its codec is dropped and it stays
+          // content-only in both modes.
+          if (name === "grep") delete tool.output
           tool.execute = async (input, call) => {
             // Forks/children of remote sessions must never start out local.
             const before = snapshot.get(call.sessionID)
@@ -330,8 +330,8 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
             return router.route(current, call.sessionID,
               async () => {
                 const result = await original.execute(input, call)
-                if (name === "shell") return result
-                // Core also rejects an output value when there is no output codec.
+                if (name !== "grep") return result
+                // Core rejects an output value when there is no output codec.
                 // Native rendered content and metadata still pass through intact.
                 const { output: _output, ...rendered } = result
                 return rendered

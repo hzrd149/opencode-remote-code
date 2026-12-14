@@ -57,6 +57,7 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
   return {
     name: "shell",
     description: `Execute commands in ${shellName} on the remote machine.`,
+    options: { codemode: false },
     // Also declare the structured result when registered directly in legacy mode.
     output: {
       type: "object",
