@@ -112,10 +112,12 @@ export function createShellTool(ctx: RemoteToolContext): RemoteToolDefinition {
           `Remote Code: "timeout" must be a finite number of milliseconds, got ${JSON.stringify(args.timeout)}`
         )
       }
-      const timeout = rawTimeout
-      if (timeout < 0) {
+      if (rawTimeout < 0) {
         throw new Error("Timeout must be a non-negative number")
       }
+      // 0 means "no explicit timeout": use the configured default rather than
+      // letting the pool substitute its own (and report "timed out after 0ms").
+      const timeout = rawTimeout === 0 ? ctx.limits.shellTimeout : rawTimeout
 
       // 2. Working directory. A model-supplied relative path resolves against
       //    the workspace root; the canonical remote form is what the dialect

@@ -30,8 +30,8 @@ start a new `Unreleased` section for subsequent changes.
   instead of being rewritten. Empty `oldString`, no-op edits and ambiguous matches
   without `replaceAll` fail; non-UTF-8 files are refused. The patch parser is
   strict as well and reports line-numbered errors.
-- **Shell `timeout: 0` no longer disables the timeout**; it uses the 2-minute
-  transport default. Negative values are rejected. Remote commands are never
+- **Shell `timeout: 0` no longer disables the timeout**; it uses the configured
+  `timeout` option (2 minutes by default). Negative values are rejected. Remote commands are never
   unbounded.
 - **The local mirror is removed.** The `mirror`/`mirrorRoot` option is ignored with
   a warning; nothing from the remote is cached on the local disk.

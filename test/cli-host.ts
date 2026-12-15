@@ -76,8 +76,11 @@ try {
     } }
   assert.equal(await runCLI(args, deps), 7)
   assert.equal(attached, 1)
-  // The plugin wake must not leave a "Remote Code: {...}" message in the transcript.
-  assert.deepEqual(await client.session.inbox.list({ sessionID }), [])
+  // The plugin wake must not leave a "Remote Code: {...}" status dump; the only
+  // transcript entry is the connect transition marker.
+  const inbox = await client.session.inbox.list({ sessionID }) as { payload?: { text?: string } }[]
+  assert.equal(inbox.length, 1, JSON.stringify(inbox))
+  assert.match(inbox[0]!.payload?.text ?? "", /^Remote Code: connected to /)
   await fs.writeFile(path.join(directory, "sentinel"), "LOCAL ONLY")
   const probe = async () => {
     await client.session.command({ sessionID, name: "runtime-probe", text: JSON.stringify({ action: "tool", args: { path: "sentinel" } }) })

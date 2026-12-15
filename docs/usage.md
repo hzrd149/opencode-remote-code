@@ -98,7 +98,11 @@ name, so permission rules can allow, ask or deny them like any other tool.
 | `remote_status` | none | Reports where the session's tools run |
 
 Permission resources are `user@host:port:workdir`; "always allow" saves
-`user@host:port`.
+`user@host:port:*`. Permission is asked before any local key file or agent
+socket is touched. A host chosen by the model never receives the plugin-option
+`password` or `passphrase` unless you connected to that same `user@host:port`
+yourself in this OpenCode process; key and agent authentication are inherited.
+Key files must be regular files of at most 64 KiB.
 
 `remote_subagent` connects the child **before** prompting it, so a child never
 runs locally; if the connection fails, the empty child is removed. Omitting
@@ -245,7 +249,7 @@ the [configuration reference](configuration.md#search-limits-and-ignores).
 The `timeout` argument is in milliseconds and defaults to the `timeout` option
 (2 minutes). A timed-out or cancelled command is stopped with `TERM`, then `KILL`
 after 2 s, and reported separately from a nonzero exit code. `0` uses the
-2-minute transport default (it no longer disables the timeout), and negative
+configured `timeout` option (it no longer disables the timeout), and negative
 values are rejected: remote commands are never unbounded. Commands killed by a
 signal report `128 + n` and the signal name.
 
