@@ -9,10 +9,11 @@ and `activateIn`, belong to upstream history.
 
 ## Unreleased
 
-These entries cover the first scoped npm release, including current working-tree
-changes. The inherited `package.json` version is not a published fork release.
-When publishing, replace this heading with the release version and date, and
-start a new `Unreleased` section for subsequent changes.
+## 4.0.0 - 2026-12-16
+
+The first fork release under a new version number. `3.0.1` on npm was an early
+publish of part of these changes under the inherited upstream version; this
+section lists everything since the fork.
 
 ### Breaking changes
 
