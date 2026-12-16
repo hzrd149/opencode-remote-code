@@ -16,7 +16,8 @@ const { Server, utils } = ssh2
 assert.equal(loadConfig({ agentSocket: 42 }), null)
 assert.throws(() => loadConfig({ host: "host", agentSocket: 42 }), /agentSocket/)
 assert.equal(loadConfig({ host: "host", "agent-socket": "/test/socket" }).agentSocket, "/test/socket")
-assert.throws(() => resolveSSHAuth({}, {}), /no SSH-agent socket.*background service/)
+// POSIX has no default agent; Windows falls back to the OpenSSH pipe instead.
+assert.throws(() => resolveSSHAuth({}, {}, "linux"), /no SSH-agent socket.*background service/)
 console.log("PASS agent configuration and missing environment")
 
 if (process.platform === "win32") {

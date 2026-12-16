@@ -18,7 +18,7 @@
  * Agent forwarding is never enabled (zero-credential guarantee). Neither
  * passwords, passphrases nor private-key paths appear in any error message.
  */
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync } from "node:fs"
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import ssh2, { type AnyAuthMethod, type BaseAgent, type ConnectConfig, type ParsedKey } from "ssh2"
@@ -192,10 +192,15 @@ function checkAgentEndpoint(endpoint: string, platform: NodeJS.Platform): void {
   if (!endpoint.trim() || endpoint.includes("\0")) {
     throw new Error(`Remote Code: no SSH-agent socket available. ${AGENT_HELP}`)
   }
-  // Named pipes and Pageant on Windows are not filesystem entries. On POSIX
+  // Named pipes and Pageant on Windows are not filesystem entries; any other
+  // Windows endpoint (an AF_UNIX socket file) must at least exist. On POSIX
   // this gives an actionable error before opening SSH connections (including
   // stale sockets).
-  if (platform === "win32") return
+  if (platform === "win32") {
+    if (endpoint.toLowerCase() === "pageant" || /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(endpoint)) return
+    if (!existsSync(endpoint)) throw new Error(`Remote Code: SSH-agent socket is unavailable. ${AGENT_HELP}`)
+    return
+  }
   try {
     if (!statSync(endpoint).isSocket()) throw new Error("not a socket")
   } catch {
