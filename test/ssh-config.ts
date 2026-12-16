@@ -396,6 +396,11 @@ await check("IdentitiesOnly: agent offers only keys matching the identity files"
   // A stale SSH_AUTH_SOCK is skipped when a key file can authenticate.
   const auth = resolveSSHAuth({ identityFiles: [plain.file], user: "u" }, { SSH_AUTH_SOCK: path.join(TMP, "stale") })
   assert.deepEqual((auth.authHandler as { type: string }[]).map((m) => m.type), ["publickey"])
+  // Windows: a missing socket file is stale too; pipes and pageant are trusted unchecked.
+  const win = resolveSSHAuth({ identityFiles: [plain.file], user: "u" }, { SSH_AUTH_SOCK: path.join(TMP, "stale") }, "win32")
+  assert.deepEqual((win.authHandler as { type: string }[]).map((m) => m.type), ["publickey"])
+  const pipe = resolveSSHAuth({ identityFiles: [plain.file], user: "u" }, { SSH_AUTH_SOCK: "\\\\.\\pipe\\openssh-ssh-agent" }, "win32")
+  assert.deepEqual((pipe.authHandler as { type: string }[]).map((m) => m.type), ["agent", "publickey"])
 })
 
 await check("Windows: OpenSSH agent pipe by default, pageant when configured", () => {

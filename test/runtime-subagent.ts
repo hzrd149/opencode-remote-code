@@ -17,9 +17,10 @@ import { READ_ONLY_RULES, finalAssistantText, parseSubagentInput } from "../dist
 
 const NAMES = ["shell", "glob", "grep", "read", "write", "edit", "patch"]
 const directory = path.join(os.tmpdir(), "remote-code-runtime-subagent")
-// Auth preflight needs a real socket; the fake backend never uses it.
+// Auth preflight needs a real socket (a named pipe on Windows, where a Unix
+// socket in the temp directory is refused); the fake backend never uses it.
 const socketDir = await fs.mkdtemp(path.join(os.tmpdir(), "rc-agent-"))
-const agentSocket = path.join(socketDir, "a.sock")
+const agentSocket = process.platform === "win32" ? `\\\\.\\pipe\\rc-agent-${process.pid}` : path.join(socketDir, "a.sock")
 const agent = net.createServer().listen(agentSocket)
 await new Promise(resolve => agent.once("listening", resolve))
 

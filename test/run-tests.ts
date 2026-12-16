@@ -238,7 +238,8 @@ function runSuite({ script, label }: { script: string; label: string }) {
     )
     child.on("close", (code) => {
       const text = `${out}\n${err}`
-      if (verbose) console.log(text.trimEnd())
+      // A failing suite always prints its output: CI logs need the assertion details.
+      if (verbose || code !== 0) console.log(text.trimEnd())
       resolve(classifySuite(label, code, text))
     })
   })

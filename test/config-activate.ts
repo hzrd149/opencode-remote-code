@@ -241,6 +241,14 @@ await check("redactSecrets removes passwords, key paths and URL userinfo", async
   assert.match(text, /<password>/)
 })
 
+await check("redactSecrets matches key paths spelled with either separator", async () => {
+  const { redactSecrets } = await import("../dist/config.js")
+  const text = redactSecrets("open 'C:\\Users\\me/.ssh/id_x' and C:\\Users\\me\\.ssh\\id_x and C:/Users/me/.ssh/id_x",
+    { key: "C:/Users/me/.ssh/id_x" })
+  assert.ok(!text.includes("id_x"), text)
+  assert.equal(text.match(/<key file>/g)?.length, 3, text)
+})
+
 await check("remoteAgentsMd defaults on and can be disabled", () => {
   assert.equal(loadConfig({ ...base }).remoteAgentsMd, true)
   assert.equal(loadConfig({ ...base, remoteAgentsMd: false }).remoteAgentsMd, false)
