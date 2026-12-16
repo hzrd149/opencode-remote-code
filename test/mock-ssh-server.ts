@@ -930,6 +930,8 @@ export async function startMockServer(options: MockServerOptions = {}) {
     refusedForwards: 0,
     /** Names of `signal` channel requests received ("TERM", "KILL", …). */
     signals: [] as string[],
+    /** Exec stdout bytes written to channels (lets tests wait for output to be sent). */
+    stdoutBytes: 0,
     /** Currently open client connections. */
     get activeConnections() { return clients.size },
     get pathViolations() { return pathMap.blocked.length },
@@ -1202,6 +1204,7 @@ function runExec(stream, command, { bashPath, rootDir, children, log, stats, pip
   }
 
   child.stdout.on("data", (chunk) => {
+    stats.stdoutBytes += chunk.length
     try {
       stream.write(chunk)
     } catch {
@@ -1455,6 +1458,7 @@ function runExecWindows(stream, command, ctx) {
       }
 
       child.stdout.on("data", (chunk) => {
+        stats.stdoutBytes += chunk.length
         try {
           stream.write(chunk)
         } catch {

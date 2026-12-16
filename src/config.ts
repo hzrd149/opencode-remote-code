@@ -378,7 +378,11 @@ export function redactSecrets(text: string, config?: object | null): string {
   }
   // Longest first, so a path is not partially replaced by one of its prefixes.
   for (const [value, label] of [...values].sort((a, b) => b[0].length - a[0].length)) {
-    out = out.split(value).join(label)
+    if (label !== "<key file>") { out = out.split(value).join(label); continue }
+    // Windows messages may spell a path with either separator, even mixed
+    // (`C:\Users\me/.ssh/id`): each separator matches both.
+    const pattern = value.split(/[\\/]/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]")
+    out = out.replace(new RegExp(pattern, "g"), label)
   }
   return out
 }

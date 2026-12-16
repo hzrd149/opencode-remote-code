@@ -129,6 +129,9 @@ try {
       const controller = new AbortController()
       const running = pool.exec("echo started; exec sleep 30", { timeout: 60_000, signal: controller.signal })
       await until(() => server.stats.execs === 1, 5000, "exec start")
+      // Wait for "started\n" to be sent, then give it time to cross the loopback
+      // before aborting (a fixed delay alone raced on slow CI runners).
+      await until(() => server.stats.stdoutBytes >= "started\n".length, 5000, "stdout sent")
       await sleep(100)
       const started = Date.now()
       controller.abort()
