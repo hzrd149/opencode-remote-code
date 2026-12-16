@@ -1,21 +1,23 @@
 /**
  * plugin-smoke.ts — loads `dist/index.js` with a fake OpenCode **V2** plugin
- * context and asserts the plugin registers the seven remote tools.
+ * context, asserts the plugin registers the seven remote tools, and executes
+ * every one of them end-to-end against the mock SSH server:
  *
- * The plugin is migrated from V1 to V2 by another agent in parallel, so this
- * test is deliberately forgiving:
- *   - dist missing / not importable      -> SKIP
- *   - default export still V1 shaped     -> SKIP
- *     (function, or `{ id, server }`)
- *   - V2 `Plugin.define({ id, setup })`  -> run the real assertions
+ *   shell, write, read, edit, patch (update + `*** Move to:` over an existing
+ *   file + add), glob, grep
  *
- * Only a plugin that claims to be V2 and then fails is reported as FAIL.
+ * Each call's effect is checked on the mock server's backing directory, and a
+ * recording `permission.assert` verifies the actions each tool requested.
+ *
+ * Everything fails hard: a missing or unimportable `dist/index.js`, a non-V2
+ * export or a failing tool call is a FAIL, never a SKIP.
  */
 
 import fsp from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Check } from "./types.ts"
+import { mockKnownHostsFile } from "./mock-ssh-server.ts"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(HERE, "..")
@@ -61,6 +63,7 @@ function classify(exported) {
 
 /** Build the fake V2 context described in the task. */
 function makeMockContext({ port, user, password }) {
+  const asserts: { action: string; resources: string[] }[] = []
   const projectDir = process.cwd()
   const added = []
   const notes = []
@@ -80,11 +83,10 @@ function makeMockContext({ port, user, password }) {
 
   const ctx = {
     options: {
-      ssh: `ssh -p ${port} ${user}@127.0.0.1`,
+      // Host-key verification stays on: the mock server writes a known_hosts file.
+      ssh: `ssh -F none -p ${port} -o UserKnownHostsFile="${mockKnownHostsFile(port)}" ${user}@127.0.0.1`,
       workdir: "/",
       password,
-      // keep the mirror out of the user's home directory
-      mirror: path.join(HERE, "tmp", "mirror"),
     },
     location: {
       directory: projectDir,
@@ -121,7 +123,12 @@ function makeMockContext({ port, user, password }) {
         [Symbol.asyncIterator]: async function* () {},
       }),
     },
-    permission: { assert: async () => {} },
+    // Recording permission service: every request is allowed and kept.
+    permission: {
+      assert: async (input) => {
+        asserts.push({ action: input.action, resources: [...(input.resources ?? [])] })
+      },
+    },
     storage: {
       get: async () => undefined,
       set: async () => {},
@@ -130,7 +137,7 @@ function makeMockContext({ port, user, password }) {
     },
   }
 
-  return { ctx, added, notes, hooks }
+  return { ctx, added, notes, hooks, asserts }
 }
 
 /**
@@ -142,8 +149,23 @@ function makeMockContext({ port, user, password }) {
  * @param {string} [opts.prefix]
  * @returns {Promise<{status:"pass"|"fail"|"skip", checks:Array, reason?:string}>}
  */
-export async function runPluginSmoke(opts: { port: number; user?: string; password?: string; distPath?: string; prefix?: string }) {
-  const { port, user = "testuser", password = "testpass", distPath = DEFAULT_DIST, prefix = "[plugin] " } = opts
+export async function runPluginSmoke(opts: {
+  port: number
+  user?: string
+  password?: string
+  distPath?: string
+  prefix?: string
+  /** Real directory behind the mock server's virtual "/" (default test/tmp/remote). */
+  rootDir?: string
+}) {
+  const {
+    port,
+    user = "testuser",
+    password = "testpass",
+    distPath = DEFAULT_DIST,
+    prefix = "[plugin] ",
+    rootDir = path.join(HERE, "tmp", "remote"),
+  } = opts
 
   const checks: Check[] = []
   const say = (line) => console.log(`${prefix}${line}`)
@@ -153,9 +175,9 @@ export async function runPluginSmoke(opts: { port: number; user?: string; passwo
     else if (status === "fail") say(`FAIL ${name}\n${prefix}     ${detail}`)
     else say(`SKIP ${name}${detail ? ` (${detail})` : ""}`)
   }
-  const skipAll = (reason) => {
-    record("plugin smoke", "skip", reason)
-    return { status: "skip", checks, reason }
+  const failAll = (reason) => {
+    record("plugin smoke", "fail", reason)
+    return { status: "fail", checks, reason }
   }
 
   /* ------------------------------ preconditions ------------------------- */
@@ -167,39 +189,35 @@ export async function runPluginSmoke(opts: { port: number; user?: string; passwo
     /* missing */
   }
   if (!stat || !stat.isFile()) {
-    return skipAll(`dist/index.js not found at ${distPath} - run \`npm run build\` first`)
+    return failAll(`dist/index.js not found at ${distPath} - run \`npm run build\` first`)
   }
 
   let mod
   try {
     mod = await import(pathToFileURL(distPath).href)
   } catch (err) {
-    // A half-built dist or a mid-migration import error must not fail the
-    // mock-server work; the plugin is being ported in parallel.
-    return skipAll(`import failed: ${(err && err.message) || err}`)
+    return failAll(`import failed: ${(err && err.message) || err}`)
   }
 
   const exported = mod.default
   const shape = classify(exported)
   if (shape.kind !== "v2") {
-    return skipAll(`dist/index.js is not a V2 plugin yet -- ${shape.detail}`)
+    return failAll(`dist/index.js is not a V2 plugin -- ${shape.detail}`)
   }
 
   /* ------------------------------ setup --------------------------------- */
 
-  const { ctx, added, notes, hooks } = makeMockContext({ port, user, password })
+  const { ctx, added, notes, hooks, asserts } = makeMockContext({ port, user, password })
 
   // Env fallbacks, in case the ported plugin still reads process.env.
   const savedEnv = {
     REMOTE_SSH: process.env.REMOTE_SSH,
     REMOTE_WORKDIR: process.env.REMOTE_WORKDIR,
     REMOTE_PASSWORD: process.env.REMOTE_PASSWORD,
-    REMOTE_MIRROR: process.env.REMOTE_MIRROR,
   }
   process.env.REMOTE_SSH = ctx.options.ssh
   process.env.REMOTE_WORKDIR = ctx.options.workdir
   process.env.REMOTE_PASSWORD = ctx.options.password
-  process.env.REMOTE_MIRROR = ctx.options.mirror
 
   const restoreEnv = () => {
     for (const [key, value] of Object.entries(savedEnv)) {
@@ -267,38 +285,96 @@ export async function runPluginSmoke(opts: { port: number; user?: string; passwo
   }
   if (notes.length) say(`NOTE ${notes.join(", ")}`)
 
-  /* --------------------------- optional live call ----------------------- */
+  /* --------------------------- live tool calls ------------------------- */
 
-  const shellTool = added.find((t) => t.name === "shell") || added.find((t) => t.name === "bash")
-  if (shellTool && typeof shellTool.execute === "function") {
+  const call = {
+    sessionID: "ses_mock",
+    messageID: "msg_mock",
+    id: "tool_mock",
+    agent: "build",
+    signal: new AbortController().signal,
+  }
+  const local = (p: string) => path.join(rootDir, ...p.split("/").filter(Boolean))
+  const readLocal = (p: string) => fsp.readFile(local(p), "utf8")
+  const summary = (list) => list.map((a) => `${a.action}:${a.resources.join("|")}`)
+
+  /**
+   * Execute one tool, then check its output, its effect and the permission
+   * actions it requested (exactly `expected`, in order).
+   */
+  const run = async (
+    label: string,
+    name: string,
+    args: Record<string, unknown>,
+    expected: string[],
+    verify: (text: string) => Promise<void> | void
+  ) => {
+    const tool = added.find((t) => t.name === name)
     try {
-      const result = await withTimeout(
-        Promise.resolve().then(() =>
-          shellTool.execute(
-            { command: "echo plugin-smoke-ok" },
-            {
-              sessionID: "ses_mock",
-              messageID: "msg_mock",
-              id: "tool_mock",
-              agent: "build",
-              abort: new AbortController().signal,
-            }
-          )
-        ),
-        60_000,
-        "shell execute"
-      )
-      const text = JSON.stringify(result ?? "")
-      record(
-        "tool shell executes over the mock server",
-        text.includes("plugin-smoke-ok") ? "pass" : "fail",
-        text.includes("plugin-smoke-ok") ? "" : `unexpected result: ${text.slice(0, 400)}`
-      )
+      if (!tool) throw new Error(`tool ${name} is not registered`)
+      const before = asserts.length
+      const result = await withTimeout(Promise.resolve().then(() => tool.execute(args, call)), 60_000, `${name} execute`)
+      const text = typeof result?.content === "string" ? result.content : JSON.stringify(result ?? "")
+      await verify(text)
+      const got = summary(asserts.slice(before))
+      if (JSON.stringify(got) !== JSON.stringify(expected)) {
+        throw new Error(`permission requests ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`)
+      }
+      record(label, "pass")
     } catch (err) {
-      // Voluntarily soft: a not-yet-finished migration may not run tools yet.
-      record("tool shell executes over the mock server", "skip", (err && err.message) || String(err))
+      record(label, "fail", (err && err.message) || String(err))
     }
   }
+  const expect = (cond: unknown, message: string) => {
+    if (!cond) throw new Error(message)
+  }
+
+  await fsp.rm(local("/smoke"), { recursive: true, force: true })
+
+  await run("shell executes over the mock server", "shell", { command: "echo plugin-smoke-ok", description: "echo" },
+    ["shell:echo plugin-smoke-ok"], (text) => expect(text.includes("plugin-smoke-ok"), `unexpected output: ${text.slice(0, 400)}`))
+
+  await run("write creates a file (and its parent directory)", "write", { filePath: "/smoke/a.txt", content: "alpha\nbeta\n" },
+    ["edit:smoke/a.txt"], async () => expect((await readLocal("/smoke/a.txt")) === "alpha\nbeta\n", "file content differs"))
+
+  await run("read returns numbered lines", "read", { path: "/smoke/a.txt" },
+    ["read:smoke/a.txt"], (text) => expect(text.includes("1: alpha") && text.includes("2: beta"), `unexpected read: ${text.slice(0, 400)}`))
+
+  await run("edit replaces text in place", "edit", { filePath: "/smoke/a.txt", oldString: "beta", newString: "gamma" },
+    ["edit:smoke/a.txt"], async () => expect((await readLocal("/smoke/a.txt")) === "alpha\ngamma\n", "edit not applied"))
+
+  await fsp.writeFile(local("/smoke/b.txt"), "stale b\n")
+  const patchText = [
+    "*** Begin Patch",
+    "*** Update File: smoke/a.txt",
+    "*** Move to: smoke/b.txt",
+    "@@",
+    " alpha",
+    "-gamma",
+    "+delta",
+    "*** Add File: smoke/c.txt",
+    "+created by patch",
+    "*** End Patch",
+  ].join("\n")
+  await run("patch updates, moves over an existing file and adds", "patch", { patchText },
+    ["edit:smoke/a.txt|smoke/b.txt|smoke/c.txt"], async () => {
+      expect((await readLocal("/smoke/b.txt")) === "alpha\ndelta\n", "moved file content differs")
+      expect((await readLocal("/smoke/c.txt")) === "created by patch\n", "added file content differs")
+      const gone = await fsp.stat(local("/smoke/a.txt")).then(() => false, () => true)
+      expect(gone, "move source still exists")
+    })
+
+  await run("glob lists matching files", "glob", { pattern: "*.txt", path: "/smoke" },
+    ["glob:*.txt"], (text) => expect(text.includes("/smoke/b.txt") && text.includes("/smoke/c.txt"), `unexpected glob: ${text}`))
+
+  await run("grep finds file contents", "grep", { pattern: "delta", path: "/smoke" },
+    ["grep:delta"], (text) => expect(text.includes("/smoke/b.txt:") && text.includes("Line 2: delta"), `unexpected grep: ${text}`))
+
+  await run("grep reports no matches honestly", "grep", { pattern: "no-such-token-xyz", path: "/smoke" },
+    ["grep:no-such-token-xyz"], (text) => expect(text.includes("No matches found"), `unexpected grep: ${text}`))
+
+  const leftovers = (await fsp.readdir(local("/smoke")).catch(() => [])).filter((n) => /\.(tmp|bak)$/.test(n))
+  record("no temp files left behind", leftovers.length === 0 ? "pass" : "fail", leftovers.join(", "))
 
   /* ------------------------------ cleanup ------------------------------- */
 

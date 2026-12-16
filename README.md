@@ -73,17 +73,16 @@ over SFTP. Other sessions are unaffected. To select a user and project explicitl
 /remote connect alice@server.example --workdir /srv/project --key ~/.ssh/id_ed25519
 ```
 
-To return to local tools:
+Return to local tools with `/remote disconnect`; reopen the last target with
+`/remote reconnect`. To change targets, disconnect first. Hosts may be
+`~/.ssh/config` aliases (including `ProxyJump`). For a Windows target, use a
+workdir such as `C:/Users/alice/project`. Omit `--key` to use an SSH agent
+available to the OpenCode service. See
+[connection arguments](docs/usage.md#connection-arguments) for all flags.
 
-```text
-/remote disconnect
-```
-
-To change SSH targets, disconnect first, then run `/remote connect` with the new
-target. For a Windows target, use a path such as `C:/Users/alice/project`.
-Omit `--key` to use an SSH agent available to the OpenCode service, or supply
-`--agent-socket` explicitly. Passwords must use the runtime RPC, not command text.
-See [connection arguments](docs/usage.md#connection-arguments) for all supported flags.
+**The server's host key must already be trusted**: connect once with `ssh`, or
+add `ssh-keyscan` output to `~/.ssh/known_hosts` (see
+[host-key verification](docs/configuration.md#host-key-verification)).
 
 Once published, `@hzrd149/opencode-remote-code` can replace the local `package`
 path in the same global configuration; keep `"options": { "runtime": true }`.
@@ -100,42 +99,41 @@ node /absolute/path/to/opencode-remote-code/dist/cli-main.js alice@server.exampl
 ```
 
 The installed executable is `remote-opencode`. It captures the terminal's
-`SSH_AUTH_SOCK`, creates a stable local session directory, connects through typed
-RPC, and attaches to that session. No model call is needed to connect.
-In-session controls are `/remote status`, `/remote disconnect`, and
-`/remote connect alice@server.example --workdir /srv/project`.
-Host-only connections such as `/remote connect server.example` or
-`/remote connect 192.168.1.20` default to your local OS username and the remote
-login home (resolved over SFTP). Quote paths with spaces:
-`/remote connect alice@host --workdir '/path with spaces'`.
-Use `--port 2222`, `--user alice`, `--agent-socket /path/to/agent`, or `--key /path/to/key`
-as needed. The CLI accepts the same target options (`--agent-socket` overrides its
-calling terminal's `SSH_AUTH_SOCK`); the slash command uses the service's configured
-authentication unless explicitly overridden. IPv6 may be bare or bracketed
-(`alice@[::1]`); specify ports separately with `--port`, never `host:port`.
-Arguments support quotes and backslash escapes, with no shell evaluation or
-variable expansion. `/remote connect --help` shows usage. The previous JSON target
-form remains supported; passwords must use RPC rather than slash-command text.
-Connections are session-specific; interrupted or failed remote sessions block
-file/shell tools until reconnect or explicit disconnect. Passwords use RPC,
-not slash-command text. Remote subagent delegation is disabled.
+`SSH_AUTH_SOCK` (on Windows, the OpenSSH agent pipe when unset), creates a stable
+local session directory, connects through typed RPC, and attaches to that
+session. It accepts the `/remote connect` flags except `--platform`/`--shell`,
+plus `--session ID`.
+
+### What to expect
 
 - **Runtime mode switches one session at a time.** For a fixed target instead,
   omit `runtime` and configure `ssh`/`host` in plugin options. In that mode,
   `activateIn` restricts activation to matching local session directories;
   without it, the configured target is active everywhere. See [configuration](docs/configuration.md).
+- **Fail closed.** Failed, restored, forked or moved remote sessions block shell
+  and file tools until `/remote reconnect` or `/remote disconnect`; they never
+  fall back to local tools silently.
+- **Secure SSH defaults.** Host keys are verified (`StrictHostKeyChecking=yes`),
+  `~/.ssh/config` is read, ProxyJump/ProxyCommand work, and agent forwarding is
+  refused. Authentication uses `key` (with optional `passphrase`), `password`, or
+  a local SSH agent, in that order. Passwords and passphrases belong in plugin
+  options or the [runtime RPC](docs/usage.md#runtime-rpc), never in chat or
+  command text.
+- **Direct and atomic.** All tools share one multiplexed SSH connection. File
+  tools read and write over SFTP without a local copy; writes go to a temporary
+  file that is renamed into place. Patch delete hunks remove files.
+- **Permissions.** Every tool asks OpenCode's permission system like its native
+  counterpart, including `external_directory` for paths outside the remote workspace.
+- **Agent tools.** `remote_subagent` runs a read-only (by default) debugging
+  subagent on a remote host; `remote_connect` and `remote_disconnect` let the
+  model move the session (each behind its own permission action), and
+  `remote_status` reports it. Native subagents of a connected session share its
+  connection.
 - `workdir` is a **remote** path. It defaults to the SSH user's home; relative
-  paths and `~` resolve there. Windows absolute paths need a drive letter, such
-  as `C:/Users/me/project`.
-- Authentication uses `key`, `password`, or a local SSH agent (`agentSocket`,
-  otherwise the service's `SSH_AUTH_SOCK`), in that order. Agent forwarding is disabled.
-  The `ssh` string is parsed, not
-  executed, and does not provide full OpenSSH command-line behavior.
-- Remote files are mirrored locally as needed. There is no remote LSP, and
-  SFTP searches can be slower than running ripgrep on the server.
-- Runtime sessions have isolated mirrors; fixed-target sessions share them.
-  Avoid concurrent edits to the same remote files. Currently,
-  `patch` delete hunks empty files rather than remove them; use `shell` to delete.
+  paths and `~` resolve there. Windows absolute paths need a drive letter.
+- There is no remote LSP, and SFTP searches can be slower than running ripgrep on
+  the server. Remote commands have no terminal: prefer bounded commands such as
+  `journalctl --no-pager -n 200`.
 
 ## Documentation
 
@@ -144,7 +142,8 @@ not slash-command text. Remote subagent delegation is disabled.
 OpenCode's model prompts, custom agents, skills, Code Mode, MCP guidance and session
 instruction entries are preserved. The plugin replaces `core/environment` with remote
 OS/shell/workspace details and `core/instructions` with the remote root `AGENTS.md`,
-read once at setup. This replaces the entire discovered-file source, including local
+read once at setup and framed as untrusted remote content (`remoteAgentsMd: false`
+disables it). This replaces the entire discovered-file source, including local
 global/configured instruction files; use custom agent instructions for shared policies.
 Nested remote instruction discovery is not automatic. Generate/compaction requests
 receive the same edits when they contain these sources; title prompts are untouched.
@@ -152,8 +151,8 @@ Stored history is unchanged, so old local instruction updates can remain in the 
 the remote context explicitly distinguishes them. No model prompt templates are bundled.
 
 - [Configuration](docs/configuration.md): options, SSH syntax, paths, search limits.
-- [Usage and troubleshooting](docs/usage.md): launchers, installation, tool behavior,
-  and limitations.
+- [Usage and troubleshooting](docs/usage.md): `/remote` commands, agent tools,
+  runtime RPC, launchers, tool behavior, and limitations.
 - [Test harness](test/README.md): test commands, coverage, and platform requirements.
 - [Changelog](CHANGELOG.md): changes since the fork and release notes for npm.
 
@@ -173,7 +172,8 @@ Tests use Node + `tsx`; Windows integration tests need Windows and PowerShell.
 See the [test guide](test/README.md) for platform requirements and runner options.
 
 Run `pnpm dev` to build the plugin and open an interactive OpenCode session with
-the local build and runtime connections enabled. OpenCode must be on `PATH`.
+the local build and runtime connections enabled. OpenCode must be on `PATH` (or
+set `OPENCODE_BIN`).
 The launcher uses a private server (`--standalone`) and an ignored local session
 directory at `tmp_test_artifacts/dev`; your usual providers and credentials remain
 available. Inside the session, connect to a remote:

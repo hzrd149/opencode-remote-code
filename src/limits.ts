@@ -84,12 +84,31 @@ export function resolveLimits(partial?: Record<string, unknown> | undefined): To
   return merged
 }
 
-/** The default ignore list, optionally extended (never replaced) by user entries. */
+/**
+ * The effective ignore list: the defaults, adjusted by the user's `ignore`
+ * option.
+ *
+ *   - `"name"`  adds a directory name (the common case: extend the defaults);
+ *   - `"!name"` removes a default, so a real `build/`, `out/` or `dist/` tree
+ *     can be searched;
+ *   - `"!*"`    drops every default; later plain entries are still added.
+ *
+ * Entries are applied in order. Non-string and blank entries are ignored.
+ */
 export function resolveIgnore(extra?: unknown): string[] {
   const names = new Set<string>(DEFAULT_IGNORE)
   if (Array.isArray(extra)) {
     for (const item of extra) {
-      if (typeof item === "string" && item.trim() !== "") names.add(item.trim())
+      if (typeof item !== "string") continue
+      const entry = item.trim()
+      if (entry === "") continue
+      if (entry.startsWith("!")) {
+        const name = entry.slice(1).trim()
+        if (name === "*") names.clear()
+        else if (name !== "") names.delete(name)
+        continue
+      }
+      names.add(entry)
     }
   }
   return [...names]

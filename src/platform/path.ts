@@ -15,8 +15,9 @@
  *
  * Windows quirks that are deliberate (see §5.1):
  *   - `/Users/x` (drive-less absolute) and `C:foo` (drive-relative) are NOT
- *     absolute. `isAbsolute()` returns false; rejecting them with a clear error
- *     is the caller's job (`config.ts`).
+ *     absolute. `isAbsolute()` returns false; `resolveRemoteInput()` (bottom
+ *     of this file) rejects them, and share-less UNC "//server", with a clear
+ *     error instead of joining them onto a base directory.
  *   - `contains()` folds case, because NTFS is case-insensitive and otherwise
  *     `C:/Users/X/...` would be judged "outside the workspace".
  *   - `toSftp()` prefixes the drive form with `/` because Win32-OpenSSH's
@@ -111,7 +112,9 @@ const posixOps: RemotePathOps = {
   },
 
   fromSftp(s: string): string {
-    return s
+    // Some servers answer realpath with a trailing slash ("/home/x/"); the
+    // canonical form never has one (except the root itself).
+    return s === "" ? s : normalizePosix(s)
   },
 }
 
@@ -161,8 +164,9 @@ function isAbsoluteWin(p: string): boolean {
   const slashed = toForwardSlashes(p)
   // Drive-absolute: "C:/x", "C:/" (but not "C:foo").
   if (/^[A-Za-z]:\//.test(slashed)) return true
-  // UNC: "//server/share" (best effort, see §5.1).
-  if (/^\/\/[^/]/.test(slashed)) return true
+  // UNC: "//server/share" (best effort, see §5.1). A share-less "//server"
+  // names no filesystem location, so it is not absolute.
+  if (/^\/\/[^/]+\/[^/]+/.test(slashed)) return true
   // "/x" is drive-relative on Windows ("root of the current drive") and "foo"
   // is plain relative: neither is acceptable as a remote absolute path.
   return false
@@ -246,4 +250,86 @@ export const windowsPathOps: RemotePathOps = windowsOps
 
 export function createPathOps(kind: PlatformKind): RemotePathOps {
   return kind === "windows" ? windowsOps : posixOps
+}
+
+// ---------------------------------------------------------------------------
+// Input resolution helpers (tool / config inputs -> canonical paths)
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a Windows path is ambiguous and must be rejected rather than resolved,
+ * or `undefined` when it is fine (drive-absolute, complete UNC, or plainly
+ * relative such as "src/a.ts"):
+ *
+ *   - "C:" / "C:foo": drive-relative, depends on the shell's per-drive cwd
+ *   - "/Users/x", "\\Users\\x": drive-less rooted, depends on the current drive
+ *   - "//server", "//server/": UNC without a share
+ */
+export function windowsPathAmbiguity(input: string): string | undefined {
+  const slashed = toForwardSlashes(input)
+  if (/^[A-Za-z]:$/.test(slashed)) return "a bare drive letter is drive-relative (the shell's current directory on that drive)"
+  if (/^[A-Za-z]:(?!\/)/.test(slashed)) return "a drive-relative path (\"C:foo\") depends on the shell's current directory on that drive"
+  if (slashed.startsWith("//")) {
+    return /^\/\/[^/]+\/[^/]+/.test(slashed) ? undefined : "a UNC path needs both a server and a share (\"//server/share\")"
+  }
+  if (slashed.startsWith("/")) return "a drive-less rooted path (\"/Users/x\") depends on the shell's current drive"
+  return undefined
+}
+
+/**
+ * Expand a leading `~` against the remote login home: "~" -> home,
+ * "~/x" (and "~\\x" on Windows) -> home + "/x". Anything else, including
+ * "~user/x", is returned unchanged (other users' homes are not resolvable over
+ * SFTP without a shell).
+ */
+export function expandHome(ops: RemotePathOps, input: string, home: string): string {
+  if (input === "~") return ops.normalize(home)
+  if (input.startsWith("~/") || (ops.kind === "windows" && input.startsWith("~\\"))) {
+    const rest = input.slice(2)
+    return rest === "" ? ops.normalize(home) : ops.join(home, rest)
+  }
+  return input
+}
+
+export interface ResolveRemoteInputOptions {
+  /** Directory relative inputs resolve against (usually the workspace root). */
+  base?: string
+  /** Canonical login home; when given, "~" and "~/..." are expanded. */
+  home?: string
+}
+
+/**
+ * Turn a user/model-supplied remote path into the canonical absolute form:
+ * expands "~" (when `home` is known), rejects the ambiguous Windows shapes
+ * (`windowsPathAmbiguity`) with a clear error, keeps absolute inputs and joins
+ * relative ones onto `base`. Containment checks remain the caller's job.
+ */
+export function resolveRemoteInput(
+  ops: RemotePathOps,
+  input: string,
+  opts: ResolveRemoteInputOptions = {}
+): string {
+  if (typeof input !== "string" || input.trim() === "") {
+    throw new Error("a non-empty remote path is required")
+  }
+  const expanded = opts.home !== undefined && opts.home !== "" ? expandHome(ops, input, opts.home) : input
+  if (ops.kind === "windows") {
+    const reason = windowsPathAmbiguity(expanded)
+    if (reason !== undefined) {
+      throw new Error(
+        `path "${input}" is not usable on a Windows remote: ${reason}. ` +
+          `Use a drive-absolute path such as "C:/Users/me/project", or a path relative to the workspace.`
+      )
+    }
+  }
+  const normalized = ops.normalize(expanded)
+  if (ops.isAbsolute(normalized)) return normalized
+  if (opts.base === undefined || opts.base === "") {
+    throw new Error(`path "${input}" is relative and there is no base directory to resolve it against`)
+  }
+  const joined = ops.join(ops.normalize(opts.base), normalized)
+  if (!ops.isAbsolute(joined)) {
+    throw new Error(`path "${input}" could not be resolved against "${opts.base}" to an absolute path`)
+  }
+  return joined
 }

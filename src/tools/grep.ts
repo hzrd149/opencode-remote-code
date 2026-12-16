@@ -19,14 +19,20 @@
  *     Line 7: const z = 3
  *
  * Differences from the shell implementation that the model can observe:
- *   - the regex dialect is JavaScript (not Rust/PCRE); leading `(?i)`/`(?m)`/`(?s)`
- *     are lifted into `RegExp` flags, anything else illegal fails loudly;
+ *   - the regex dialect is JavaScript (not Rust/PCRE); leading `(?i)`/`(?m)` are
+ *     lifted into `RegExp` flags, while `(?s)` and other inline flags are
+ *     rejected with an explanation (matching is line by line, so a match can
+ *     never span lines);
+ *   - lines longer than 64 Ki characters are matched on their prefix only, and
+ *     the output says how many such lines there were;
  *   - the byte budget (64 MiB), per-file size cap (2 MiB), match cap (100) and
  *     wall-clock budget (20 s) can cut the search short, and the output then
  *     says so instead of pretending the repo contains nothing.
  */
 import { compileSearchPattern, searchFiles } from "../remote/search.js"
 import type { RemoteToolDefinition } from "../v2-bridge.js"
+import { positiveInteger } from "./args.js"
+import { authorize, locate } from "./authorize.js"
 import { resolveRemotePath, truncationNote, type RemoteToolContext } from "./context.js"
 
 /** Matched line text is cut here so one minified file cannot flood the context. */
@@ -53,12 +59,19 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
           type: "string",
           description: "File pattern to include in the search (e.g. '*.js', '*.{ts,tsx}')",
         },
+        limit: {
+          type: "integer",
+          exclusiveMinimum: 0,
+          description: "Maximum number of matching lines to return (default: 100)",
+        },
       },
       required: ["pattern"],
       additionalProperties: false,
     },
 
-    async execute(args, _call) {
+    // Native tools are direct calls unless full Code Mode is configured.
+    options: { codemode: false },
+    async execute(args, call) {
       const pattern = typeof args.pattern === "string" ? args.pattern : ""
       if (pattern.trim() === "") {
         throw new Error('Remote Code: grep requires a non-empty "pattern" string')
@@ -73,17 +86,32 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
         throw new Error(`Pattern ${JSON.stringify(pattern)}: ${detail}`)
       }
 
+      const maxMatches = positiveInteger(args.limit, "limit") ?? ctx.limits.searchMatches
       const searchDir = args.path ? resolveRemotePath(ctx, args.path) : ctx.remoteRoot
       const include = typeof args.include === "string" && args.include.trim() !== ""
         ? args.include
         : undefined
+
+      // Native semantics: the pattern is the `grep` resource; a search
+      // directory outside the canonical workspace root needs `external_directory`.
+      const target = await locate(ctx, searchDir, "auto")
+      await authorize(ctx, call, [target], {
+        action: "grep",
+        resources: [pattern],
+        metadata: {
+          pattern,
+          root: target.resource,
+          ...(args.path ? { path: args.path } : {}),
+          ...(include ? { include } : {}),
+        },
+      })
 
       const result = await searchFiles(ctx.fs, ctx.ops, {
         root: searchDir,
         pattern,
         include,
         ignore: ctx.ignore,
-        maxMatches: ctx.limits.searchMatches,
+        maxMatches,
         maxBytes: ctx.limits.searchBytes,
         maxFileSize: ctx.limits.searchFileSize,
         maxMillis: ctx.limits.searchMillis,
@@ -101,7 +129,7 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
       const lines: string[] = []
       if (matches.length === 0) {
         if (!truncated) {
-          lines.push("No files found")
+          lines.push("No matches found")
         } else {
           lines.push(truncationNote(reason, budgetDetail(result), "grep"))
         }
@@ -126,6 +154,13 @@ export function createGrepTool(ctx: RemoteToolContext): RemoteToolDefinition {
           lines.push("")
           lines.push(truncationNote(reason, budgetDetail(result), "grep"))
         }
+      }
+
+      if (result.longLines > 0) {
+        lines.push("")
+        lines.push(
+          `(${result.longLines} line${result.longLines === 1 ? " was" : "s were"} longer than 64K characters and only matched on their beginning.)`
+        )
       }
 
       return {

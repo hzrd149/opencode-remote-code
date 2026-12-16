@@ -1,13 +1,15 @@
 // Isolated real-agent integration: never connects to or modifies the user's agent.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
-import { fileURLToPath } from "node:url"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import ssh2 from "ssh2"
-import { loadConfig } from "../dist/config.js"
+import { loadConfig as loadUserConfig } from "../dist/config.js"
 import { resolveSSHAuth } from "../dist/ssh-auth.js"
 import { createSSHPool } from "../dist/ssh-pool.js"
+/** Never read the developer's ~/.ssh/config; an explicit sshConfig still wins. */
+const loadConfig = (options?: Record<string, unknown>) => loadUserConfig(options && { sshConfig: false, ...options })
 
 const { Server, utils } = ssh2
 
@@ -26,9 +28,9 @@ for (const tool of ["ssh-agent", "ssh-add", "ssh-keygen"]) {
   catch { console.log(`SKIP real SSH-agent integration (${tool} unavailable)`); process.exit(0) }
 }
 
-const root = fileURLToPath(new URL("../tmp_test_artifacts/", import.meta.url))
-mkdirSync(root, { recursive: true })
-const dir = mkdtempSync(path.join(root, "auth-"))
+// Unix socket paths are capped at ~104-108 bytes; a deep checkout (worktrees)
+// would overflow it, so the agent socket lives under a short temp dir.
+const dir = mkdtempSync(path.join(os.tmpdir(), "oc-auth-"))
 const socket = path.join(dir, "agent")
 const key = path.join(dir, "key")
 const env = { ...process.env, SSH_AUTH_SOCK: socket }
@@ -37,6 +39,8 @@ let agentPid
 let server
 const clients = new Set<import("ssh2").Connection>()
 let signatures = 0
+/** Public-key blobs (base64) the client offered, in order. */
+const offered: string[] = []
 let forwards = 0
 let allowKey = true
 let pool
@@ -53,6 +57,7 @@ try {
     client.on("close", () => clients.delete(client))
     client.on("authentication", ctx => {
       if (ctx.username !== "test") return ctx.reject()
+      if (ctx.method === "publickey") offered.push(ctx.key.data.toString("base64"))
       if (ctx.method === "password" && ctx.password === "test-password") return ctx.accept()
       if (allowKey && ctx.method === "publickey" && ctx.key.data.equals(parsed.getPublicSSH())) {
         if (!ctx.signature) return ctx.accept()
@@ -79,8 +84,11 @@ try {
     }))
   })
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
-  const config = extra => loadConfig({ host: "127.0.0.1", port: server.address().port,
-    user: "test", pool: { command: 1, file: 1 }, ...extra })
+  // The test server reuses the client key as its host key; trust it explicitly.
+  const knownHosts = path.join(dir, "known_hosts")
+  writeFileSync(knownHosts, `[127.0.0.1]:${server.address().port} ssh-ed25519 ${parsed.getPublicSSH().toString("base64")}\n`)
+  const config = extra => ({ ...loadConfig({ host: "127.0.0.1", port: server.address().port,
+    user: "test", pool: { command: 1, file: 1 }, ...extra }), extraOptions: ["-o", `UserKnownHostsFile=${knownHosts}`] })
   async function connect(extra) {
     pool = await createSSHPool(config(extra))
     try {
@@ -91,14 +99,35 @@ try {
   }
   process.env.SSH_AUTH_SOCK = path.join(dir, "missing")
   await connect({ agentSocket: socket })
-  assert.equal(signatures, 2, "both pools must prove possession via agent signatures")
+  assert.equal(signatures, 1, "the single multiplexed connection proves possession once via an agent signature")
   assert.equal(forwards, 0)
   console.log("PASS explicit agent socket overrides environment; signed exec and SFTP, no forwarding")
 
   process.env.SSH_AUTH_SOCK = socket
   await connect({})
-  assert.equal(signatures, 4)
-  console.log("PASS SSH_AUTH_SOCK default authenticates both pools")
+  assert.equal(signatures, 2)
+  console.log("PASS SSH_AUTH_SOCK default authenticates the connection")
+
+  // IdentitiesOnly: a crowded agent offers only the configured identity.
+  const extraKeys = [1, 2, 3].map(n => {
+    const file = path.join(dir, `extra${n}`)
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", file])
+    return file
+  })
+  execFileSync("ssh-add", ["-D"], { env, stdio: "pipe" })
+  for (const file of [...extraKeys, key]) execFileSync("ssh-add", [file], { env, stdio: "pipe" })
+  const sshConfigFile = path.join(dir, "ssh_config")
+  // The private key is moved aside: only its .pub tells the filter which agent key to use.
+  writeFileSync(`${key}-only.pub`, readFileSync(`${key}.pub`))
+  writeFileSync(sshConfigFile, `Host 127.0.0.1\n  IdentityFile ${key}-only\n  IdentitiesOnly yes\n`)
+  const keyBlob = parsed.getPublicSSH().toString("base64")
+  offered.length = 0
+  await connect({ sshConfig: sshConfigFile })
+  assert.ok(offered.length > 0 && offered.every(blob => blob === keyBlob), `only the configured key was offered (${offered.length})`)
+  offered.length = 0
+  await connect({})
+  assert.ok(offered.some(blob => blob !== keyBlob), "without IdentitiesOnly the other agent keys are offered first")
+  console.log("PASS IdentitiesOnly filters the agent to the ssh-config IdentityFile (no MaxAuthTries exhaustion)")
 
   allowKey = false
   await assert.rejects(createSSHPool(config({})), /SSH-agent authentication failed.*server authorizes/)

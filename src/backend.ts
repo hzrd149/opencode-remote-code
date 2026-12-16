@@ -1,15 +1,12 @@
-import fs from "fs/promises"
+import { createHash } from "node:crypto"
 import type { SFTPWrapper } from "ssh2"
 
-import { describeRemoteConfig, type RemoteConfig } from "./config.js"
+import { describeRemoteConfig, redactSecrets, type RemoteConfig } from "./config.js"
 import { createLogger } from "./log.js"
 import { createDialect } from "./platform/dialect.js"
 import { detectRemote } from "./platform/detect.js"
 import { createRemoteFs } from "./remote/fs.js"
-import { PathMapper } from "./mirror/path-mapper.js"
-import { ManifestManager } from "./mirror/manifest.js"
-import { SyncEngine } from "./mirror/sync.js"
-import { createSSHPool, type SSHPool } from "./ssh-pool.js"
+import { acquireSharedPool, createSSHPool, sharedPoolKey, type SSHPool } from "./ssh-pool.js"
 import { createEditTool } from "./tools/edit.js"
 import { createGlobTool } from "./tools/glob.js"
 import { createGrepTool } from "./tools/grep.js"
@@ -18,6 +15,7 @@ import { createReadTool } from "./tools/read.js"
 import { createShellTool } from "./tools/shell.js"
 import { createWriteTool } from "./tools/write.js"
 import type { RemoteToolContext } from "./tools/context.js"
+import { PathLocks } from "./tools/locks.js"
 import { applyRemoteContext } from "./system-prompt.js"
 import {
   createPermissionGateway,
@@ -29,7 +27,7 @@ import {
 const MAX_AGENTS_MD_BYTES = 256 * 1024
 
 export async function createRemoteBackend(ctx: PluginContext, config: RemoteConfig) {
-    const logger = createLogger(config.debug)
+    const logger = createLogger(config.debug, config.logTag)
     await logger.log("Plugin loaded")
     await logger.log(describeRemoteConfig(config))
 
@@ -40,7 +38,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
     // ---------------------------------------------------------------------
     let sshPool: SSHPool | undefined
     try {
-      sshPool = await createSSHPool(config)
+      // Sessions (and debug subagents) to the same target share one SSH
+      // connection — and with it one ProxyJump chain / ProxyCommand process.
+      sshPool = await acquireSharedPool(transportKey(config), () => createSSHPool(config))
 
       const detected = await detectRemote(
         {
@@ -61,23 +61,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
 
       const remoteFs = createRemoteFs(sshPool, detected.pathOps)
 
-      const mapper = new PathMapper({
-        mirrorRoot: config.mirrorRoot,
-        user: config.user,
-        host: config.host,
-        port: config.port,
-        remoteRoot: detected.workdir,
-        ops: detected.pathOps,
-      })
-
-      // The mirror is wiped on every start (correctness over cache): stale local
-      // copies must never be confused with remote state. The manifest lives
-      // inside the namespace, so the wipe has to happen before it is loaded.
-      await fs.rm(mapper.mirrorNamespace, { recursive: true, force: true }).catch(() => {})
-
-      const manifest = new ManifestManager(mapper, (m) => void logger.log(m))
-      await manifest.load()
-      const sync = new SyncEngine(remoteFs, mapper, manifest, (m) => void logger.log(m))
+      // File tools read and write directly over SFTP, in memory: there is no
+      // local mirror (and so nothing on the local disk to wipe, leak or go
+      // stale).
 
       // The only place the shell dialect is needed: staged scripts for oversized
       // PowerShell payloads go through SFTP, so `deps` is wired here.
@@ -85,10 +71,14 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         pathOps: detected.pathOps,
         pwsh: detected.pwshAvailable,
         shell: detected.shell,
+        ...(detected.loginShell === undefined ? {} : { loginShell: detected.loginShell }),
         tempDir: detected.tempDir,
+        tempDirFallbacks: detected.tempDirFallbacks,
+        codePages: detected.codePages,
         deps: {
           upload: async (remotePath, content) => {
-            await remoteFs.writeFile(remotePath, Buffer.from(content, "utf8"))
+            // Uniquely named new file: nothing to protect, skip temp+rename.
+            await remoteFs.writeFile(remotePath, Buffer.from(content, "utf8"), { atomic: false })
           },
           unlink: (remotePath) => remoteFs.unlink(remotePath),
         },
@@ -100,10 +90,10 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         pool: sshPool,
         ops: detected.pathOps,
         remoteRoot: detected.workdir,
+        home: detected.home,
         dialect,
         fs: remoteFs,
-        mapper,
-        sync,
+        locks: new PathLocks(),
         permission,
         limits: { ...config.limits, shellTimeout: config.timeout },
         ignore: config.ignore,
@@ -134,14 +124,14 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         )) !== null
 
       let agentsMd: string | undefined
-      try {
+      if (config.remoteAgentsMd) try {
         const stat = await remoteFs.stat(agentsPath)
         if (stat && stat.file && stat.size <= MAX_AGENTS_MD_BYTES) {
           const buf = await remoteFs.readFile(agentsPath)
-          if (!buf.includes(0)) agentsMd = dialect.decode(buf).trim() || undefined
+          if (!buf.includes(0)) agentsMd = dialect.decode(buf, "stdout").trim() || undefined
         }
       } catch (error) {
-        await logger.log(`AGENTS.md not loaded: ${(error as Error).message}`)
+        await logger.log(`AGENTS.md not loaded: ${redactSecrets((error as Error).message, config)}`)
       }
 
       await logger.log(
@@ -155,7 +145,9 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
             shellName: dialect.shellName,
             shellHint: dialect.promptHint(),
             isGitRepo,
+            target: `${config.user}@${config.host.includes(":") ? `[${config.host}]` : config.host}:${config.port}`,
             agentsMd,
+            agentsMdEnabled: config.remoteAgentsMd,
           })
         if (required && !applied) {
           throw new Error("Remote Code requires OpenCode 2.2.7+ instruction-source metadata (core/environment)")
@@ -168,19 +160,39 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
       // 5. Cleanup (replaces V1's `session.deleted` handler).
       // ---------------------------------------------------------------------
       const close = async () => {
-        await logger.log("Plugin cleanup: saving manifest and closing SSH pool")
-        await manifest.save().catch(() => {})
+        await logger.log("Plugin cleanup: closing SSH pool")
         await sshPool?.close().catch(() => {})
       }
       return { tools, context, close, workdir: detected.workdir, platform: detected.kind,
-        host: config.host, port: config.port, user: config.user }
+        host: config.host, port: config.port, user: config.user,
+        ...(config.hostAlias !== undefined ? { alias: config.hostAlias } : {}) }
     } catch (error) {
       // A failed backend owns no registrations. Close transport and let the
       // caller decide whether this is a legacy setup failure or a blocked session.
-      await logger.log(`setup failed: ${(error as Error).message}`)
+      await logger.log(`setup failed: ${redactSecrets((error as Error).message, config)}`)
       await sshPool?.close().catch(() => {})
       throw error
     }
+}
+
+/**
+ * Shared-pool identity: `sharedPoolKey` (endpoint, credentials, `-o` options,
+ * pool limits) plus everything ssh config and proxies contribute to how the
+ * connection is made. Secrets only enter as part of a SHA-256 digest.
+ */
+export function transportKey(config: RemoteConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const extra = {
+    identityFiles: config.identityFiles ?? [],
+    identitiesOnly: config.identitiesOnly ?? null,
+    passphrase: config.passphrase ?? null,
+    agentDisabled: config.agentDisabled ?? false,
+    proxyJump: config.proxyJump ?? [],
+    proxyCommand: config.proxyCommand ?? null,
+    // The agent socket matters whenever ssh-config identities may use it.
+    agentSocket: config.agentSocket ?? env["SSH_AUTH_SOCK"] ?? null,
+  }
+  const digest = createHash("sha256").update(JSON.stringify(extra)).digest("hex").slice(0, 16)
+  return `${sharedPoolKey(config, env)}~${digest}`
 }
 
 /** `realpath` over a pooled SFTP session — the probe detection needs first. */

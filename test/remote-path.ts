@@ -10,7 +10,14 @@
 
 import assert from "node:assert/strict"
 
-import { createPathOps, posixPathOps, windowsPathOps } from "../dist/platform/path.js"
+import {
+  createPathOps,
+  expandHome,
+  posixPathOps,
+  resolveRemoteInput,
+  windowsPathAmbiguity,
+  windowsPathOps,
+} from "../dist/platform/path.js"
 
 let pass = 0
 const failures = []
@@ -210,6 +217,69 @@ check("windows toSftp/fromSftp round-trip", () => {
   assert.equal(w.fromSftp("/C:/"), "C:/")
   for (const path of ["C:/Users/x/a.ts", "C:/", "C:/Users"]) {
     assert.equal(w.fromSftp(w.toSftp(path)), path, `round-trip failed for ${path}`)
+  }
+})
+
+// ===========================================================================
+// M11 / H21 regressions
+// ===========================================================================
+check("posix fromSftp: trailing slashes are normalised away (root kept)", () => {
+  assert.equal(p.fromSftp("/home/x/"), "/home/x")
+  assert.equal(p.fromSftp("/home/x//"), "/home/x")
+  assert.equal(p.fromSftp("/"), "/")
+  assert.equal(p.fromSftp(""), "")
+})
+
+check("windows isAbsolute: UNC needs server AND share", () => {
+  assert.equal(w.isAbsolute("//server/share"), true)
+  assert.equal(w.isAbsolute("\\\\server\\share\\x"), true)
+  assert.equal(w.isAbsolute("//server"), false)
+  assert.equal(w.isAbsolute("//server/"), false)
+  assert.equal(w.isAbsolute("\\\\server"), false)
+})
+
+check("windowsPathAmbiguity: flags drive-relative, bare drive, drive-less and share-less UNC", () => {
+  for (const bad of ["C:", "c:", "C:foo", "C:foo\\bar", "/Users/x", "\\Users\\x", "/", "//server", "//server/"]) {
+    assert.ok(windowsPathAmbiguity(bad), `expected ${JSON.stringify(bad)} to be rejected`)
+  }
+  for (const ok of ["C:/", "C:\\x", "//server/share", "src/a.ts", "a.ts", ".", "..", "\\\\?\\C:\\x"]) {
+    assert.equal(windowsPathAmbiguity(ok), undefined, `expected ${JSON.stringify(ok)} to be accepted`)
+  }
+})
+
+check("expandHome: ~ and ~/x expand, ~user and inner ~ do not", () => {
+  assert.equal(expandHome(p, "~", "/home/x"), "/home/x")
+  assert.equal(expandHome(p, "~/", "/home/x"), "/home/x")
+  assert.equal(expandHome(p, "~/a/../b", "/home/x"), "/home/x/b")
+  assert.equal(expandHome(p, "~bob/a", "/home/x"), "~bob/a")
+  assert.equal(expandHome(p, "a/~/b", "/home/x"), "a/~/b")
+  assert.equal(expandHome(p, "~\\a", "/home/x"), "~\\a", "backslash is a filename char on POSIX")
+  assert.equal(expandHome(w, "~\\a\\b", "C:/Users/x"), "C:/Users/x/a/b")
+  assert.equal(expandHome(w, "~/a", "C:/Users/x"), "C:/Users/x/a")
+})
+
+check("resolveRemoteInput posix: absolute, relative, ~", () => {
+  const opts = { base: "/srv/app", home: "/home/x" }
+  assert.equal(resolveRemoteInput(p, "/etc/hosts", opts), "/etc/hosts")
+  assert.equal(resolveRemoteInput(p, "src/a.ts", opts), "/srv/app/src/a.ts")
+  assert.equal(resolveRemoteInput(p, "~/.bashrc", opts), "/home/x/.bashrc")
+  assert.equal(resolveRemoteInput(p, "~/.bashrc", { base: "/srv/app" }), "/srv/app/~/.bashrc", "no home -> no expansion")
+  assert.throws(() => resolveRemoteInput(p, "", opts), /non-empty/)
+  assert.throws(() => resolveRemoteInput(p, "rel"), /no base directory/)
+})
+
+check("resolveRemoteInput windows: rejects ambiguous shapes instead of misresolving (H21)", () => {
+  const opts = { base: "C:/proj", home: "C:/Users/x" }
+  assert.equal(resolveRemoteInput(w, "C:\\Windows\\win.ini", opts), "C:/Windows/win.ini")
+  assert.equal(resolveRemoteInput(w, "src\\a.ts", opts), "C:/proj/src/a.ts")
+  assert.equal(resolveRemoteInput(w, "~\\Desktop", opts), "C:/Users/x/Desktop")
+  assert.equal(resolveRemoteInput(w, "//srv/share/x", opts), "//srv/share/x")
+  for (const bad of ["C:foo", "C:", "/Users/x", "\\Users\\x", "//server"]) {
+    assert.throws(
+      () => resolveRemoteInput(w, bad, opts),
+      /is not usable on a Windows remote: .*Use a drive-absolute path/,
+      bad
+    )
   }
 })
 

@@ -92,6 +92,9 @@ set "HOST_ONLY="
 if defined REMOTE_SSH for /f "tokens=2 delims=@" %%a in ("%REMOTE_SSH%") do set "HOST_ONLY=%%a"
 REM Keep only the first whitespace/colon delimited piece (drops trailing flags or :port)
 if defined HOST_ONLY for /f "tokens=1 delims=: " %%a in ("%HOST_ONLY%") do set "HOST_ONLY=%%a"
+REM Without user@ ("ssh host", "ssh -p 22 host") the destination is the last word.
+if not defined HOST_ONLY if defined REMOTE_SSH for %%a in (%REMOTE_SSH%) do set "HOST_ONLY=%%a"
+if defined HOST_ONLY if "%HOST_ONLY:~0,1%"=="-" set "HOST_ONLY="
 if not defined HOST_ONLY set "HOST_ONLY=unknown"
 
 if not defined REMOTE_WORKDIR goto no_workdir
@@ -164,5 +167,7 @@ REM the child environment.)
 echo [remote-opencode] note: the remote is configured in opencode.jsonc plugin options (see README.md).
 echo [remote-opencode] session directory: %SESSION_DIR%
 
-opencode %OPENCODE_ARGS%
-endlocal
+REM "call" returns here when opencode is an npm .cmd shim, and keeps its exit code.
+call opencode %OPENCODE_ARGS%
+set "OPENCODE_EXIT=%ERRORLEVEL%"
+endlocal & exit /b %OPENCODE_EXIT%
