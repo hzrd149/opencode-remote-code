@@ -133,6 +133,9 @@ section lists everything since the fork.
 
 ### Fixed
 
+- Windows: a stale `SSH_AUTH_SOCK` pointing at a missing socket file is skipped
+  (named pipes and Pageant are still used unchecked), and key paths are redacted
+  from errors whether spelled with `\`, `/` or both.
 - `remote-opencode --session` reattaches to a session connected through an
   `~/.ssh/config` alias whose `HostName` differs; the runtime status now reports `alias`.
 - Support OpenCode 2.3's shell output schema; remote tools return native output
