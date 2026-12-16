@@ -12,49 +12,44 @@ switches the session back to local tools.
 
 ## Requirements
 
-- OpenCode 2.2.7+ (V2 instruction-source metadata is required), compatible with the `@opencode/plugin` version in [package.json](package.json).
-- Node.js 20+ for the plugin's Node runtime and tests.
+- OpenCode 2.2.7+ (V2 instruction-source metadata is required); tested with 2.5.
+- Node.js 20+ for the `remote-opencode` terminal launcher, and for building and
+  testing from source. The plugin itself runs inside OpenCode.
 - A remote SSH server with SFTP and a POSIX shell, or OpenSSH for Windows with
   PowerShell 5.1/7. No remote Node.js, Python, Git, or ripgrep is needed.
 
 ## Quick start: install globally, connect per session
 
-### 1. Build the plugin
+### 1. Enable the plugin globally
 
-The scoped npm package is not published yet. Build a local checkout using the pnpm
-version pinned in `package.json`:
-
-```sh
-git clone https://github.com/hzrd149/opencode-remote-code.git
-cd opencode-remote-code
-pnpm install --frozen-lockfile
-pnpm run build
-```
-
-### 2. Enable it globally
-
+The plugin is published on npm as
+[`@hzrd149/opencode-remote-code`](https://www.npmjs.com/package/@hzrd149/opencode-remote-code).
 Add this entry to `plugins` in **`~/.config/opencode/opencode.jsonc`** (or
-`$XDG_CONFIG_HOME/opencode/opencode.jsonc` when set). Use the absolute path to your
-built checkout and keep your other configuration entries:
+`$XDG_CONFIG_HOME/opencode/opencode.jsonc` when set), keeping your other
+configuration entries. OpenCode installs the package itself:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/absolute/path/to/opencode-remote-code",
+      "package": "@hzrd149/opencode-remote-code",
       "options": { "runtime": true }
     }
   ]
 }
 ```
 
+To run an unreleased version instead, build a checkout
+(`pnpm install --frozen-lockfile && pnpm run build`) and set `package` to its
+absolute path; see [Development](#development).
+
 This makes `/remote` available across projects. Sessions start with local tools;
 no SSH connection is opened until you connect. Leave `ssh`, `host`, and `activateIn`
 out of this global runtime configuration. OpenCode reloads configuration changes
 automatically; use `/reload` if needed.
 
-### 3. Switch the current session to SSH
+### 2. Switch the current session to SSH
 
 Open OpenCode in your usual project directory, or use an existing session. Enter:
 
@@ -84,21 +79,19 @@ available to the OpenCode service. See
 add `ssh-keyscan` output to `~/.ssh/known_hosts` (see
 [host-key verification](docs/configuration.md#host-key-verification)).
 
-Once published, `@hzrd149/opencode-remote-code` can replace the local `package`
-path in the same global configuration; keep `"options": { "runtime": true }`.
-
 ## Important behavior
 
 ### Connect from the terminal
 
 With the global runtime configuration above, you can also connect before opening
-the OpenCode UI:
+the OpenCode UI. Install the `remote-opencode` launcher from the same package:
 
 ```sh
-node /absolute/path/to/opencode-remote-code/dist/cli-main.js alice@server.example --workdir /srv/project
+npm install -g @hzrd149/opencode-remote-code
+remote-opencode alice@server.example --workdir /srv/project
 ```
 
-The installed executable is `remote-opencode`. It captures the terminal's
+`remote-opencode` captures the terminal's
 `SSH_AUTH_SOCK` (on Windows, the OpenSSH agent pipe when unset), creates a stable
 local session directory, connects through typed RPC, and attaches to that
 session. It accepts the `/remote connect` flags except `--platform`/`--shell`,
@@ -115,8 +108,8 @@ plus `--session ID`.
   fall back to local tools silently.
 - **Secure SSH defaults.** Host keys are verified (`StrictHostKeyChecking=yes`),
   `~/.ssh/config` is read, ProxyJump/ProxyCommand work, and agent forwarding is
-  refused. Authentication uses `key` (with optional `passphrase`), `password`, or
-  a local SSH agent, in that order. Passwords and passphrases belong in plugin
+  refused. Authentication uses `key` (with optional `passphrase`), then
+  `password`, then a local SSH agent and `~/.ssh/config` `IdentityFile` keys. Passwords and passphrases belong in plugin
   options or the [runtime RPC](docs/usage.md#runtime-rpc), never in chat or
   command text.
 - **Direct and atomic.** All tools share one multiplexed SSH connection. File
@@ -171,6 +164,10 @@ MOCK_SSH_BASH=/bin/bash pnpm test --dialect=posix
 Tests use Node + `tsx`; Windows integration tests need Windows and PowerShell.
 See the [test guide](test/README.md) for platform requirements and runner options.
 
+The repository's `opencode.json` loads the checkout itself (`"package": "./"`), so
+running `opencode` in the repository root tests the current build. Run
+`pnpm run build` after source changes, then `/reload`.
+
 Run `pnpm dev` to build the plugin and open an interactive OpenCode session with
 the local build and runtime connections enabled. OpenCode must be on `PATH` (or
 set `OPENCODE_BIN`).
@@ -201,4 +198,4 @@ After source changes, exit and rerun `pnpm dev` to load a fresh build.
 
 Forked from [vibed-this/opencode-remote-code](https://github.com/vibed-this/opencode-remote-code),
 which forked [zz6zz666's original OpenCode V1 plugin](https://github.com/zz6zz666/opencode-remote-code).
-Published package name: `@hzrd149/opencode-remote-code`. License: MIT.
+Published on npm as `@hzrd149/opencode-remote-code`. License: [MIT](LICENSE).
