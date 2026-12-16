@@ -155,7 +155,10 @@ function isAbsoluteRemote(workdir: string): boolean {
 
 /** True when a connected runtime already points at the target this launcher would connect. */
 function sameTarget(status: RuntimeStatus, options: Arguments): boolean {
-  if (status.host?.toLowerCase() !== options.host.toLowerCase() || status.port !== options.port || status.user !== options.user) return false
+  // A target given as an ssh-config alias reports its resolved HostName as host.
+  const wanted = options.host.toLowerCase()
+  if (status.host?.toLowerCase() !== wanted && status.alias?.toLowerCase() !== wanted) return false
+  if (status.port !== options.port || status.user !== options.user) return false
   // `~`-relative workdirs resolve remotely; the session directory already pins them.
   if (!isAbsoluteRemote(options.workdir)) return true
   const normalize = (value: string) => normalizeWorkdir(value.replace(/\\/g, "/"))

@@ -132,6 +132,8 @@ start a new `Unreleased` section for subsequent changes.
 
 ### Fixed
 
+- `remote-opencode --session` reattaches to a session connected through an
+  `~/.ssh/config` alias whose `HostName` differs; the runtime status now reports `alias`.
 - Support OpenCode 2.3's shell output schema; remote tools return native output
   shapes (only `grep` drops its codec), so results render like local ones.
 - Avoid replacing OpenCode's complete prompt with bundled templates, including

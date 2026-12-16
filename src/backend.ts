@@ -164,7 +164,8 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         await sshPool?.close().catch(() => {})
       }
       return { tools, context, close, workdir: detected.workdir, platform: detected.kind,
-        host: config.host, port: config.port, user: config.user }
+        host: config.host, port: config.port, user: config.user,
+        ...(config.hostAlias !== undefined ? { alias: config.hostAlias } : {}) }
     } catch (error) {
       // A failed backend owns no registrations. Close transport and let the
       // caller decide whether this is a legacy setup failure or a blocked session.

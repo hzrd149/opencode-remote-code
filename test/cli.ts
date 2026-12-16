@@ -127,6 +127,11 @@ try {
   assert.equal(await runCLI(["host", "--session", "ses_test"], deps), 7)
   assert.equal(connects.length, 0)
   assert.equal(attached, 2)
+  // An ssh-config alias reports its resolved HostName as host; the alias still matches.
+  status = { phase: "connected", host: "10.0.0.5", alias: "Host", port: 22, user, workdir: "/home/someone" }
+  assert.equal(await runCLI(["host", "--session", "ses_test"], deps), 7)
+  assert.equal(connects.length, 0)
+  assert.equal(attached, 3)
   status = { phase: "connected", host: "other", port: 22, user, workdir: "/home/someone" }
   await assert.rejects(runCLI(["host", "--session", "ses_test"], deps), /connected to .*other.*\/remote disconnect/)
   status = { phase: "connecting" }
@@ -139,7 +144,7 @@ try {
   status = { phase: "connected", host: "host", port: 22, user, workdir: "/srv/app" }
   assert.equal(await runCLI(["host", "--workdir", "/srv/app/", "--session", "ses_test"], { ...deps, directory: () => directory }), 7)
   assert.notEqual(absolute, directory)
-  assert.equal(attached, 3)
+  assert.equal(attached, 4)
   assert.equal(created, 2)
 
   // Runtime missing: the created session is cleaned up and the cause is kept.

@@ -443,6 +443,7 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       const backend = router.connection(sessionID)
       return { sessionID, phase: router.status(sessionID), ...(backend ? {
         workdir: backend.workdir, platform: backend.platform, host: backend.host, port: backend.port, user: backend.user,
+        ...(backend.alias !== undefined ? { alias: backend.alias } : {}),
       } : {}) }
     }
     /**

@@ -41,6 +41,8 @@ export interface RuntimeStatus {
   workdir?: string
   platform?: string
   host?: string
+  /** The ssh-config Host alias the target was given as, when it differs from host. */
+  alias?: string
   port?: number
   user?: string
 }
@@ -62,7 +64,7 @@ const output = {
   type: "object", properties: {
     sessionID: session, phase: { enum: ["local", "connecting", "connected", "failed"] },
     workdir: { type: "string" }, platform: { type: "string" },
-    host: { type: "string" }, port: { type: "integer" }, user: { type: "string" },
+    host: { type: "string" }, alias: { type: "string" }, port: { type: "integer" }, user: { type: "string" },
   }, required: ["sessionID", "phase"], additionalProperties: false,
 } as const
 const errors = { operation_failed: { type: "object", additionalProperties: false } } as const
