@@ -1,5 +1,7 @@
 import { Rpc } from "@opencode/schema/rpc"
 
+export { RemoteStatus, type StatusSnapshot, type StatusTarget } from "./status-rpc.js"
+
 const session = { type: "string", minLength: 1 } as const
 const sessionInput = { type: "object", properties: { sessionID: session }, required: ["sessionID"], additionalProperties: false } as const
 

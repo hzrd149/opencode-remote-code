@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { loadConfig, isWithinActivateIn, redactSecrets } from "./config.js"
 import { createRemoteBackend } from "./backend.js"
 import { setupRuntime } from "./runtime.js"
+import { RemoteStatus, type StatusSnapshot } from "./status-rpc.js"
 
 export default Plugin.define({
   id: "remote-code",
@@ -31,6 +32,15 @@ export default Plugin.define({
     if (!config || (config.activateIn.length > 0 && !isWithinActivateIn(config.activateIn, ctx.location?.directory))) return
     let backend: Awaited<ReturnType<typeof createRemoteBackend>> | undefined
     const registrations: { dispose(): Promise<void> }[] = []
+    const target = { host: config.host, port: config.port, user: config.user,
+      ...(config.hostAlias !== undefined ? { alias: config.hostAlias } : {}), ...(config.workdir ? { workdir: config.workdir } : {}) }
+    // Until the remote tools are registered the native local ones are in effect.
+    let status = (): StatusSnapshot => ({ mode: "fixed", phase: "connecting", tools: "local", target })
+    let statusRegistration: { dispose(): Promise<void> } | undefined
+    // Registered first, and kept after a failure, so the TUI can show both. Display only: never stops the tools.
+    try {
+      statusRegistration = await ctx.rpc.register(RemoteStatus, { snapshot: async () => status() })
+    } catch (error) { console.error(`[remote-code] status display unavailable: ${(error as Error).message}`) }
     try {
       backend = await createRemoteBackend(ctx, config)
       const connected = backend
@@ -40,13 +50,18 @@ export default Plugin.define({
       for (const name of ["context", "generate", "compaction"] as const) {
         registrations.push(await ctx.session.hook(name, event => connected.context(event, name === "context")))
       }
+      status = () => ({ mode: "fixed", phase: "connected", tools: "remote", link: connected.link(),
+        target: { ...target, workdir: connected.workdir, platform: connected.platform } })
     } catch (error) {
       for (const registration of registrations.reverse()) await registration.dispose().catch(() => {})
       await backend?.close().catch(() => {})
-      console.error(`[remote-code] setup failed: ${redactSecrets((error as Error).message, config)}`)
-      return
+      const reason = redactSecrets((error as Error).message, config)
+      console.error(`[remote-code] setup failed: ${reason}`)
+      status = () => ({ mode: "fixed", phase: "failed", tools: "local", target, reason })
+      return async () => { await statusRegistration?.dispose().catch(() => {}) }
     }
     return async () => {
+      await statusRegistration?.dispose().catch(() => {})
       for (const registration of registrations.reverse()) await registration.dispose().catch(() => {})
       await backend?.close()
     }

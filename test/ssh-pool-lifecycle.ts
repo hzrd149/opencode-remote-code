@@ -377,6 +377,7 @@ async function testReplenishIsBounded(server) {
   try {
     const ok = await pool.exec("echo before-outage")
     assert.match(ok.stdout, /before-outage/)
+    assert.deepEqual(pool.link(), { state: "up" })
 
     // Kill the server out from under the pool and wait for connections to drop.
     await server.close()
@@ -398,6 +399,11 @@ async function testReplenishIsBounded(server) {
     const queued = pool.exec("echo during-outage")
     queued.catch(() => {})
 
+    const dropped = pool.link()
+    assert.equal(dropped.state, "reconnecting", JSON.stringify(dropped))
+    assert.equal(dropped.maxAttempts, 3)
+    assert.ok(dropped.attempt >= 1 && dropped.attempt <= 3 && dropped.error, JSON.stringify(dropped))
+
     const giveUpDeadline = Date.now() + 25000
     let gaveUp = false
     while (Date.now() < giveUpDeadline) {
@@ -412,6 +418,10 @@ async function testReplenishIsBounded(server) {
       gaveUp,
       `replenish() never gave up; logs=${JSON.stringify(logs.counters.messages)}`
     )
+
+    const lost = pool.link()
+    assert.equal(lost.state, "down", JSON.stringify(lost))
+    assert.match(lost.error, /ECONNREFUSED/)
 
     const failLogs = logs.counters.error
     // 1 = first failure of the round, 2 = summary on giving up. Nothing more.
@@ -442,6 +452,26 @@ async function testReplenishIsBounded(server) {
   }
 }
 
+/** A dropped connection is reported while it is replaced, and the error clears afterwards. */
+async function testLinkRecovers(server) {
+  const { ConnectionPool } = await loadPool()
+  const pool = new ConnectionPool(makeConfig(server.port, { password: server.password, user: server.user }))
+  try {
+    await pool.ready
+    const conn = (await pool.acquireSlot()).conn
+    pool.evict(conn, new Error("simulated drop"))
+    assert.deepEqual(pool.link(), { state: "reconnecting", attempt: 1, maxAttempts: 3, error: "simulated drop" })
+    const deadline = Date.now() + 5000
+    while (pool.link().state !== "up" && Date.now() < deadline) await sleep(20)
+    assert.deepEqual(pool.link(), { state: "up" })
+    await pool.close()
+    assert.equal(pool.link().state, "down")
+    return "reconnecting -> up"
+  } finally {
+    await pool.close()
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 
 async function main() {
@@ -460,6 +490,7 @@ async function main() {
     await check("close() is idempotent and terminal", () =>
       testCloseIsIdempotentAndTerminal(server)
     )
+    await check("link() reports a drop and its recovery", () => testLinkRecovers(server))
     await check("close() rejects queued waiters", () => testQueuedWaiterRejectedOnClose(server))
   } catch (err) {
     fail("start mock ssh server", err)

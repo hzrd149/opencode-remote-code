@@ -6,7 +6,7 @@ import { createLogger } from "./log.js"
 import { createDialect } from "./platform/dialect.js"
 import { detectRemote } from "./platform/detect.js"
 import { createRemoteFs } from "./remote/fs.js"
-import { acquireSharedPool, createSSHPool, sharedPoolKey, type SSHPool } from "./ssh-pool.js"
+import { acquireSharedPool, createSSHPool, sharedPoolKey, type LinkState, type SSHPool } from "./ssh-pool.js"
 import { createEditTool } from "./tools/edit.js"
 import { createGlobTool } from "./tools/glob.js"
 import { createGrepTool } from "./tools/grep.js"
@@ -163,7 +163,12 @@ export async function createRemoteBackend(ctx: PluginContext, config: RemoteConf
         await logger.log("Plugin cleanup: closing SSH pool")
         await sshPool?.close().catch(() => {})
       }
-      return { tools, context, close, workdir: detected.workdir, platform: detected.kind,
+      const pool = sshPool
+      const link = (): LinkState => {
+        const state = pool.link()
+        return state.error === undefined ? state : { ...state, error: redactSecrets(state.error, config) }
+      }
+      return { tools, context, close, link, workdir: detected.workdir, platform: detected.kind,
         host: config.host, port: config.port, user: config.user,
         ...(config.hostAlias !== undefined ? { alias: config.hostAlias } : {}) }
     } catch (error) {

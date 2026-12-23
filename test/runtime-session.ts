@@ -22,7 +22,7 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
   const transforms: ((editor: unknown) => void)[] = []
   let tools = new Map<string, { execute: (input: unknown, call: unknown) => Promise<unknown> }>()
   let command: { execute: (input: unknown) => Promise<void> } | undefined
-  let rpc: Record<string, (input: unknown, context: unknown) => Promise<unknown>> | undefined
+  const rpc: Record<string, (input: unknown, context: unknown) => Promise<unknown>> = {}
   const queue: unknown[] = []
   let wake: (() => void) | undefined
   let streamFailures = 0
@@ -64,7 +64,7 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
       reload,
       list: async () => [...tools.keys()],
     },
-    rpc: { register: async (_def: unknown, handlers: typeof rpc) => { rpc = handlers; return { dispose: async () => {} } } },
+    rpc: { register: async (_def: unknown, handlers: typeof rpc) => { Object.assign(rpc, handlers); return { dispose: async () => {} } } },
     command: {
       transform: async (callback: (editor: unknown) => void) => {
         callback({ add: (definition: typeof command) => { command = definition } })
@@ -88,7 +88,7 @@ function fakeContext(options: Record<string, unknown> = { runtime: true }, initi
     tool: (name: string) => tools.get(name)!,
     call: (name: string, sessionID: string) => tools.get(name)!.execute({ path: "x" }, { sessionID }),
     command: (sessionID: string, text: string) => command!.execute({ sessionID, prompt: { text } }),
-    rpc: (method: string, input: unknown) => rpc![method](input, { error: (_code: string, message: string) => ({ error: message }) }),
+    rpc: (method: string, input: unknown) => rpc[method](input, { error: (_code: string, message: string) => ({ error: message }) }),
     emit: (event: unknown) => { queue.push(event); wake?.() },
     failStream: (count: number) => { streamFailures = count },
   }
@@ -215,6 +215,62 @@ console.log("PASS runtime lineage: restored, forked, child and moved sessions fa
   assert.ok(errors.some(message => /ssh\/host/.test(message)))
 }
 console.log("PASS runtime connect validation: config/auth errors leave sessions local without markers or secret leaks; disconnect --help")
+
+// ---- status snapshots for the TUI ----------------------------------------
+{
+  const meta = { host: "prod-1", port: 2222, user: "alice", workdir: "/srv/app" }
+  const fake = fakeContext({ runtime: true, password: "global-secret" }, { "runtime/session/ses_old": meta })
+  for (const id of ["ses_old", "ses_new", "ses_bad"]) fake.sessions.set(id, session(id))
+  fake.sessions.set("ses_fork", session("ses_fork", { fork: { sessionID: "ses_old" } }))
+  fake.sessions.set("ses_kid", session("ses_kid", { parentID: "ses_new" }))
+  fake.sessions.set("ses_lost", session("ses_lost", { parentID: "ses_gone" }))
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let link: Record<string, unknown> = { state: "up" }
+  const cleanup = await setupRuntime(fake.ctx as never, { openBackend: (async (_ctx: unknown, config: { host: string; port: number; user: string }) => {
+    if (config.host === "bad") throw new Error("login with global-secret refused")
+    await gate
+    return { tools: [], context: async () => {}, close: async () => {}, link: () => link,
+      workdir: "/srv", platform: "posix", host: config.host, port: config.port, user: config.user }
+  }) as never })
+  const snapshot = (sessionID: string) => fake.rpc("snapshot", { sessionID }) as Promise<Record<string, any>>
+  try {
+    assert.deepEqual(await snapshot("ses_new"), { mode: "runtime", phase: "local", tools: "local" })
+    assert.deepEqual(await snapshot("ses_old"), { mode: "runtime", phase: "failed", tools: "blocked", target: meta, reason: "restored after a restart" })
+    // Asked before any tool ran: must already say blocked, never local.
+    const fork = await snapshot("ses_fork")
+    assert.equal(fork.tools, "blocked")
+    assert.equal(fork.reason, "forked from remote session ses_old")
+
+    const connecting = fake.rpc("connect", { sessionID: "ses_new", target: { host: "h", user: "bob" } })
+    await settle()
+    const pending = await snapshot("ses_new")
+    assert.equal(pending.phase, "connecting")
+    assert.equal(pending.tools, "blocked")
+    assert.deepEqual(pending.target, { host: "h", port: 22, user: "bob" })
+    release()
+    await connecting
+    assert.deepEqual(await snapshot("ses_new"), { mode: "runtime", phase: "connected", tools: "remote", link: { state: "up" },
+      target: { host: "h", port: 22, user: "bob", workdir: "/srv", platform: "posix" } })
+    link = { state: "reconnecting", attempt: 2, maxAttempts: 3, error: "lost" }
+    assert.deepEqual((await snapshot("ses_new")).link, link)
+    const kid = await snapshot("ses_kid")
+    assert.equal(kid.tools, "remote")
+    assert.equal(kid.sharedWith, "ses_new")
+
+    await fake.rpc("connect", { sessionID: "ses_bad", target: { host: "bad", user: "bob" } })
+    const bad = await snapshot("ses_bad")
+    assert.equal(bad.tools, "blocked")
+    assert.equal(bad.target.host, "bad")
+    assert.equal(bad.reason, "login with <password> refused")
+    await fake.rpc("disconnect", { sessionID: "ses_bad" })
+    assert.deepEqual(await snapshot("ses_bad"), { mode: "runtime", phase: "local", tools: "local" })
+
+    assert.equal((await snapshot("ses_lost")).tools, "blocked", "an unverifiable lineage is not reported as local")
+    assert.ok((await snapshot("ses_unknown")).error)
+  } finally { await cleanup?.() }
+}
+console.log("PASS runtime status snapshots: local, connecting, connected, reconnecting, failed (redacted), restored, forked, child")
 
 // ---- M2: argument parsing and target merging -----------------------------
 assert.deepEqual(parseCommandArguments(splitArguments("alice@corp.example@host")), { host: "host", user: "alice@corp.example" })

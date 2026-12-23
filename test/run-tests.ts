@@ -136,6 +136,8 @@ const UNIT_SUITES = [
   { script: "tool-permissions.ts", label: "tool permission suite", slow: false },
   { script: "tool-files.ts", label: "direct SFTP file tools suite", slow: false },
   { script: "tool-parity.ts", label: "native tool parity suite", slow: false },
+  { script: "tui-status.ts", label: "TUI status suite", slow: false },
+  { script: "status-fixed.ts", label: "fixed-target status suite", slow: false },
   { script: "plugin-entry.ts", label: "plugin entry suite", slow: false },
   { script: "harness.ts", label: "test harness suite", slow: false },
   { script: "ssh-pool-lifecycle.ts", label: "ssh-pool lifecycle suite", slow: true },

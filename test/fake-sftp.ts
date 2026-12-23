@@ -233,6 +233,7 @@ export function poolFor(sftp: FakeSftp) {
       throw new Error("unexpected exec")
     },
     async close() {},
+    link: () => ({ state: "up" }),
     async withSftp(fn: (s: any) => Promise<unknown>) {
       return fn(sftp)
     },

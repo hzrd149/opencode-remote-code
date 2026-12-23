@@ -24,6 +24,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.jsx"
+    },
     "./rpc": {
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
@@ -33,6 +37,7 @@
     "dist",
     "docs",
     "index.js",
+    "tui.js",
     "launchers",
     "CHANGELOG.md",
     "README.zh-CN.md"
@@ -46,7 +51,21 @@
     "test": "node scripts/build.mjs && tsx test/run-tests.ts"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.2.7"
+    "@opencode/plugin": "^2.2.7",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@opencode/client": "^2.2.7",
@@ -56,8 +75,12 @@
   },
   "devDependencies": {
     "@opencode/plugin": "^2.2.7",
+    "@opencode/theme": "2.3.0",
+    "@opentui/core": "0.9.17",
+    "@opentui/solid": "0.9.17",
     "@types/node": "^20.0.0",
     "@types/ssh2": "^1.15.5",
+    "solid-js": "^1.9.21",
     "tsx": "^4.20.0",
     "typescript": "^5.4.0"
   },

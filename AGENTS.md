@@ -54,6 +54,10 @@ suites directly. See the test guide for host requirements.
 - `src/remote-tools.ts`: `remote_subagent`/`remote_connect`/`remote_disconnect`/`remote_status`
   definitions and input checks; never accept passwords, passphrases, ProxyCommand or ssh config paths.
 - `src/rpc.ts`: the public `./rpc` `RemoteRuntime` definition and target schema.
+- `src/status-rpc.ts`: read-only `RemoteStatus` snapshot for display, registered in both modes. It
+  must never report `local` for a session whose next tool call would be blocked.
+- `src/tui.tsx`, `src/tui-status.ts`: terminal UI sidebar/footer status. OpenCode compiles the shipped
+  `dist/tui.jsx`; keep logic in `tui-status.ts`, which Node can test. The root `tui.js` shim mirrors `index.js`.
 - `src/target-arguments.ts`: `/remote connect` and CLI argument parsing (no shell evaluation).
 - `src/cli.ts`: caller-agent capture, runtime connection, and local service attachment.
 - `launchers/`: stable local session directories, not remote configuration.

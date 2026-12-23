@@ -32,6 +32,11 @@ export class RuntimeRouter<T extends RuntimeConnection> {
   }
   status(id: string): RuntimePhase { return this.entries.get(id)?.phase ?? "local" }
   reason(id: string): string | undefined { return this.entries.get(id)?.reason }
+  /** Record why a connect failed; never replaces the reason of another transition. `reason` must be redacted. */
+  explain(id: string, reason: string) {
+    const entry = this.entries.get(id)
+    if (entry?.phase === "failed" && entry.reason === undefined) entry.reason = reason
+  }
   connection(id: string): T | undefined { return this.entries.get(id)?.connection }
   /** A target change is in flight for this session. */
   busy(id: string): boolean { return this.pending.has(id) }

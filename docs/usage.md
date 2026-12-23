@@ -37,6 +37,27 @@ shell (an ssh config alias is kept as typed). Credentials are never stored: the
 plugin options apply again, or pass `--key`/`--agent-socket`. `/remote wake` is a
 silent no-op the CLI uses to load the plugin.
 
+### Connection status in the terminal UI
+
+The same plugin entry adds a **Remote** section to the session sidebar and a short
+indicator next to the prompt, in runtime and fixed-target mode. Both are hidden while
+a session simply uses local tools.
+
+| Indicator | Meaning |
+| --- | --- |
+| `● alice@server` | Connected; tools run on the remote |
+| `◌ connecting server` | The first connection is being opened |
+| `↻ reconnecting server` | The connection dropped and is being replaced |
+| `✗ lost server` | Three attempts failed; another round starts within 30 seconds or with the next tool call |
+| `✗ remote blocked` | Not connected; tools are blocked until `/remote reconnect` or `/remote disconnect` |
+| `✗ remote failed (local tools)` | A fixed target failed at startup, so tools run **locally** |
+| `? remote status unavailable` | The OpenCode service stopped answering for a remote session |
+
+The sidebar adds the workdir, platform and last error. If your configuration hides the
+sidebar, only the prompt indicator is visible until you toggle it. A network that goes
+silent is noticed once SSH keepalives fail, after about 30-40 seconds by default
+(`ServerAliveInterval`, `ServerAliveCountMax`).
+
 ### Connection arguments
 
 `/remote connect [user@]host [options]` and `remote-opencode [user@]host [options]`
@@ -139,6 +160,10 @@ location. Target fields (`RuntimeTargetSchema`): `ssh`, `host`, `port`, `user`,
 (`yes`/`accept-new`/`no`) and `knownHostsFile` (path or array). Unset fields
 come from the plugin options. Paths are local to the OpenCode service, and
 `proxyCommand` is deliberately not accepted.
+
+The same module exports `RemoteStatus`, a read-only definition available in both
+modes. Its `snapshot({ sessionID })` returns the phase, where tools run
+(`local`/`remote`/`blocked`), the target, the link state and the last error.
 
 ```ts
 import { OpenCode } from "@opencode/client"

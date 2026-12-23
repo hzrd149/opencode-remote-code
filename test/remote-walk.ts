@@ -733,6 +733,7 @@ function makeStub({
   const pool: SSHPool = {
     async exec() { throw new Error("unexpected exec in SFTP-only test") },
     async close() {},
+    link: () => ({ state: "up" }),
     async withSftp(fn) {
       return fn(sftp as unknown as SFTPWrapper, new AbortController().signal)
     },
@@ -834,6 +835,7 @@ await check("createRemoteFs: mkdirp is one round trip when the directory exists"
   const stubPool: SSHPool = {
     async exec() { throw new Error("unexpected exec in SFTP-only test") },
     async close() {},
+    link: () => ({ state: "up" }),
     async withSftp(fn) {
       return fn({
         stat: (p, cb) => {

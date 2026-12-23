@@ -46,6 +46,16 @@ await check("build output dist/index.js exists (run `npm run build`)", () => {
   assert.ok(fs.existsSync(dist), `missing ${dist} — run \`npm run build\` first`)
 })
 
+// The JSX is compiled by OpenCode, so Node can only check that the files line up.
+await check("terminal UI entrypoints exist (./tui export and root tui.js)", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"))
+  const target = path.join(REPO_ROOT, pkg.exports["./tui"].import)
+  assert.ok(fs.existsSync(target), `missing ${target}`)
+  assert.ok(pkg.files.includes("tui.js"), "tui.js must be published")
+  const shim = fs.readFileSync(path.join(REPO_ROOT, "tui.js"), "utf8")
+  assert.ok(shim.includes(`"${pkg.exports["./tui"].import}"`), "root tui.js must point at the ./tui export")
+})
+
 // ---------------------------------------------------------------------------
 // 2. the shim must expose the same plugin definition as the build output
 // ---------------------------------------------------------------------------

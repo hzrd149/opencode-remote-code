@@ -12,7 +12,7 @@ switches the session back to local tools.
 
 ## Requirements
 
-- OpenCode 2.2.7+ (V2 instruction-source metadata is required); tested with 2.5.
+- OpenCode 2.2.7+ (V2 instruction-source metadata is required); tested with 2.6.
 - Node.js 20+ for the `remote-opencode` terminal launcher, and for building and
   testing from source. The plugin itself runs inside OpenCode.
 - A remote SSH server with SFTP and a POSIX shell, or OpenSSH for Windows with
@@ -78,6 +78,10 @@ available to the OpenCode service. See
 **The server's host key must already be trusted**: connect once with `ssh`, or
 add `ssh-keyscan` output to `~/.ssh/known_hosts` (see
 [host-key verification](docs/configuration.md#host-key-verification)).
+
+The terminal UI shows the target, connection state and any error in the sidebar and
+next to the prompt; local sessions show nothing. See
+[connection status](docs/usage.md#connection-status-in-the-terminal-ui).
 
 ## Important behavior
 

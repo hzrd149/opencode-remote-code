@@ -1,7 +1,7 @@
 // Loaded only by the runtime/CLI host tests. No model or provider is involved.
 import fs from "node:fs/promises"
 import { Plugin } from "@opencode/plugin"
-import { RemoteRuntime } from "../../../dist/rpc.js"
+import { RemoteRuntime, RemoteStatus } from "../../../dist/rpc.js"
 
 export default Plugin.define({
   id: "remote-code-runtime-test",
@@ -17,6 +17,7 @@ export default Plugin.define({
           if (input.action === "schemas") result = (await ctx.tool.list()).filter(t => ["read", "write", "edit", "patch", "shell", "glob", "grep"].includes(t.id)).map(t => ({ name: t.id, declaresOutput: t.output !== undefined }))
           else if (input.action === "connect") result = await rpc.connect({ sessionID, target: input.target })
           else if (input.action === "status") result = await rpc.status({ sessionID })
+          else if (input.action === "snapshot") result = await ctx.rpc(RemoteStatus).snapshot({ sessionID })
           else if (input.action === "disconnect") result = await rpc.disconnect({ sessionID })
           else {
             const tool = input.action === "stale" ? captured.get(sessionID) : (await ctx.tool.list()).find(t => t.id === (input.tool ?? "read"))

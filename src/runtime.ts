@@ -5,6 +5,7 @@ import { loadConfig, isWithinActivateIn, redactSecrets, type RemoteConfig } from
 import { RuntimeRouter } from "./runtime-router.js"
 import { RemoteRuntime, RuntimeTargetSchema, type RuntimeConnectInput, type RuntimeReconnectInput, type RuntimeSessionInput,
   type RuntimeStatus } from "./rpc.js"
+import { RemoteStatus, type StatusSnapshot } from "./status-rpc.js"
 import { resolveSSHAuth } from "./ssh-auth.js"
 import { applyBlockedContext, remoteDelegation } from "./system-prompt.js"
 import { createRemoteTools, finalAssistantText, READ_ONLY_RULES, REMOTE_CONNECT, REMOTE_DISCONNECT, REMOTE_SUBAGENT,
@@ -97,6 +98,9 @@ function blockedReason(origin: string, meta?: TargetMeta) {
   return `${origin}${meta ? `; last target ${describeTarget(meta)}` : ""}. Reconnect with \`${reconnectHint(meta)}\` ` +
     "(add --key/--agent-socket as needed) or run `/remote disconnect` to use local tools"
 }
+
+/** The cause alone, without the target and reconnect advice `blockedReason` appends. */
+function cause(reason: string) { return reason.split(/; last target |\. Reconnect with `/, 1)[0] }
 
 /** Directory identity: case-insensitive on Windows. */
 export function samePath(a: string, b: string, platform = process.platform): boolean {
@@ -446,6 +450,29 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         ...(backend.alias !== undefined ? { alias: backend.alias } : {}),
       } : {}) }
     }
+    /** What the TUI shows: never "local" for a session whose next tool call would be blocked. */
+    async function snapshot(id: string): Promise<StatusSnapshot> {
+      try {
+        // A remote_subagent child is about to be connected by its own call; do not race it.
+        if (!spawned.has(id)) await guard(id)
+      } catch (error) {
+        return { mode: "runtime", phase: "failed", tools: "blocked",
+          reason: `could not check whether this session is remote: ${redactSecrets((error as Error).message, options)}` }
+      }
+      const phase = router.status(id)
+      if (phase === "local") return { mode: "runtime", phase, tools: "local" }
+      const backend = router.connection(id)
+      const meta = metas.get(id)
+      const reason = router.reason(id)
+      const parent = parents.get(id)
+      const target = backend ? { host: backend.host, port: backend.port, user: backend.user, workdir: backend.workdir,
+        platform: backend.platform, ...(backend.alias !== undefined ? { alias: backend.alias } : {}) }
+        : meta && { host: meta.host, port: meta.port, user: meta.user, ...(meta.workdir ? { workdir: meta.workdir } : {}) }
+      return { mode: "runtime", phase, tools: backend ? "remote" : "blocked",
+        ...(target ? { target } : {}), ...(backend ? { link: backend.link() } : {}),
+        ...(reason ? { reason: cause(reason) } : {}),
+        ...(readOnly.has(id) ? { readOnly: true } : {}), ...(parent ? { sharedWith: parent } : {}) }
+    }
     /**
      * Targets the user connected to themselves (RPC, /remote): the only hosts a
      * model-chosen target may send the plugin-option password/passphrase to.
@@ -518,6 +545,7 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
       } catch (error) {
         const message = redactSecrets((error as Error).message, config)
         if (router.status(id) === "failed") {
+          router.explain(id, message)
           await notify(id, `Remote Code: connecting to ${describeTarget(meta)} failed: ${message}\n` +
             "Shell and file tools are blocked for this session until it reconnects or runs /remote disconnect.")
         }
@@ -731,6 +759,15 @@ export async function setupRuntime(ctx: PluginContext, dependencies: RuntimeDepe
         catch (error) { return context.error("operation_failed", failure(error, input), {}) }
       },
     }))
+    // Display only: the runtime must keep working on a host that refuses it.
+    try {
+      registrations.push(await ctx.rpc.register(RemoteStatus, {
+        snapshot: async (input, context) => {
+          try { return await snapshot(await session(input as RuntimeSessionInput)) }
+          catch (error) { return context.error("operation_failed", failure(error, input), {}) }
+        },
+      }))
+    } catch (error) { console.error(`[remote-code] status display unavailable: ${(error as Error).message}`) }
     registrations.push(await ctx.command.transform(editor => {
       editor.add({
         name: "remote", description: "Remote target: connect [user@]host [--workdir PATH] [--port PORT] [--agent-socket PATH | --key PATH] | reconnect | status | disconnect",

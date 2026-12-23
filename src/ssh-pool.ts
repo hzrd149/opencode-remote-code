@@ -84,7 +84,23 @@ export interface SSHPool {
    * request (and clean up), because the call only rejects once `fn` settles.
    */
   withSftp<T>(fn: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<T>, options?: SftpOptions): Promise<T>
+  /** Health of the transport right now; reads local state only, never probes the remote. */
+  link(): LinkState
   close(): Promise<void>
+}
+
+/**
+ * `up`: at least one live connection. `reconnecting`: none, and an attempt (or
+ * its backoff) is in progress. `down`: none, and a round of attempts was
+ * exhausted; the next health check or tool call starts another.
+ */
+export interface LinkState {
+  state: "up" | "reconnecting" | "down"
+  /** The attempt in progress or waiting for its backoff (reconnecting only). */
+  attempt?: number
+  maxAttempts?: number
+  /** Why the connection was lost, or why the last attempt failed. May contain secrets: redact before showing. */
+  error?: string
 }
 
 /** Transport tuning; defaults come from `config.pool` (see `createSSHPool`). */
@@ -250,6 +266,10 @@ export class ConnectionPool {
   private healthRunning = false
   private status: PoolStatus = "connecting"
   private replenishing = false
+  /** Failed attempts of the current replenish() round. */
+  private failedAttempts = 0
+  /** Why no connection is live; cleared when one is. */
+  private linkError?: string
   private pendingConnects = new Set<PendingConnect>()
   private retrySleepTimer?: NodeJS.Timeout
   private cancelRetrySleep?: () => void
@@ -364,6 +384,7 @@ export class ConnectionPool {
           client.setNoDelay(true)
           conn = { id: this.nextId++, client, slots: new Set(), limit: this.maxChannels, dead: false }
           this.conns.push(conn)
+          this.linkError = undefined
           resolve(conn)
           // Hand the new connection's channels to anyone already waiting.
           this.processQueue()
@@ -408,10 +429,23 @@ export class ConnectionPool {
     this.conns = this.conns.filter((c) => c !== conn)
     if (conn.sftp) this.closeSftpSession(conn.sftp, reason)
     destroyClient(conn.client)
+    if (this.conns.length === 0) this.linkError = reason.message
     if (!this.isClosed() && (this.queue.length > 0 || this.conns.length === 0)) {
       this.replenish().catch(() => {})
     }
     this.processQueue()
+  }
+
+  link(): LinkState {
+    if (this.conns.length > 0) return { state: "up" }
+    const error = this.linkError === undefined ? {} : { error: this.linkError }
+    if (this.isClosed() || !this.replenishing) return { state: "down", ...error }
+    return {
+      state: "reconnecting",
+      attempt: Math.min(this.failedAttempts + 1, REPLENISH_MAX_ATTEMPTS),
+      maxAttempts: REPLENISH_MAX_ATTEMPTS,
+      ...error,
+    }
   }
 
   /** The first live connection with a free channel (primary first, so extras can idle out). */
@@ -548,6 +582,7 @@ export class ConnectionPool {
     if (this.replenishing || !this.needsConnection()) return
 
     this.replenishing = true
+    this.failedAttempts = 0
     let failures = 0
     let lastError: Error | undefined
     try {
@@ -561,6 +596,8 @@ export class ConnectionPool {
         } catch (err) {
           lastError = err as Error
           failures++
+          this.failedAttempts = failures
+          if (this.conns.length === 0) this.linkError = lastError.message
           if (this.isClosed()) break
           // Log only the first failure of this round; the rest is summarised.
           if (failures === 1) {
@@ -976,6 +1013,8 @@ export async function createSSHPool(config: RemoteConfig, options: SSHPoolOption
       }
       throw lastError!
     },
+
+    link: () => pool.link(),
 
     async close() {
       if (closed) return
@@ -1497,6 +1536,7 @@ export async function acquireSharedPool(key: string, factory: () => Promise<SSHP
       if (released) return Promise.reject(new Error("Connection pool closed"))
       return pool.withSftp(fn, options)
     },
+    link: () => pool.link(),
     close: release,
   }
 }

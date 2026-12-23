@@ -80,6 +80,9 @@ OpenCode 服务可访问的 SSH agent。全部参数见[连接参数](docs/usage
 发布后可将同一全局配置中的本地 `package` 路径替换为 `@hzrd149/opencode-remote-code`，
 保留 `"options": { "runtime": true }`。
 
+终端界面会在侧边栏和输入框旁显示远端目标、连接状态和错误；本地会话不显示。
+见[连接状态](docs/usage.md#connection-status-in-the-terminal-ui)。
+
 ## 重要行为
 
 ### 从终端连接

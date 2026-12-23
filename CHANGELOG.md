@@ -9,6 +9,8 @@ and `activateIn`, belong to upstream history.
 
 ## Unreleased
 
+- The terminal UI shows the remote target, connection state and errors in the sidebar and next to the prompt.
+
 ## 4.0.0 - 2026-12-16
 
 The first fork release under a new version number. `3.0.1` on npm was an early
