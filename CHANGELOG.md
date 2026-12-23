@@ -9,6 +9,8 @@ and `activateIn`, belong to upstream history.
 
 ## Unreleased
 
+## 4.1.0 - 2026-12-23
+
 - The terminal UI shows the remote target, connection state and errors in the sidebar and next to the prompt.
 
 ## 4.0.0 - 2026-12-16

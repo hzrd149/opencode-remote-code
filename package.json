@@ -1,6 +1,6 @@
 {
   "name": "@hzrd149/opencode-remote-code",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "OpenCode plugin that lets AI agents edit and run commands on a remote machine over SSH — Windows (OpenSSH + PowerShell) or POSIX — with zero footprint on the remote side",
   "type": "module",
   "packageManager": "pnpm@12.21.0",
